@@ -12,7 +12,8 @@
     "lint": "eslint .",
     "lint:fix": "eslint --fix .",
     "format": "prettier --write \"**/*.{js,jsx,ts,tsx,json,md,css}\"",
-    "prepare": "husky install"
+    "prepare": "husky install",
+    "postinstall": "node scripts/patch-next-font-loader.cjs"
   },
   "lint-staged": {
     "*.{js,jsx,ts,tsx}": [
