@@ -59,6 +59,7 @@ coverage/
 .cache/
 .vercel
 .env*
+!.env.local.example
 
 # desktop sync export (build artifact, deliverable lives in D:/AI/BibleReadAloud-sync)
 export-desktop/
