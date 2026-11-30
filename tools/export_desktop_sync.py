@@ -21,7 +21,7 @@
 
 用法：
   python3 tools/export_desktop_sync.py --outdir /mnt/d/AI/BibleQuest2026/export-desktop
-      [--baseline tools/BibleUNV.txt]
+      [--baseline /path/to/old/BibleUNV.txt]
 """
 
 import argparse
@@ -81,7 +81,12 @@ def load_baseline(path: Path) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--outdir", required=True)
-    ap.add_argument("--baseline", default=str(REPO / "tools" / "BibleUNV.txt"))
+    ap.add_argument(
+        "--baseline", default="",
+        help="optional: 舊版 BibleUNV.txt（做逐節 diff 用）。"
+             "原始檔喺 GitHub archive: "
+             "https://raw.githubusercontent.com/appstester0919/"
+             "UNV-bible-reader-2025/main/BibleUNV.txt")
     args = ap.parse_args()
 
     out = Path(args.outdir)
@@ -113,10 +118,13 @@ def main() -> int:
 
     # ---- 3. 逐節 diff（相对 baseline；baseline 冇 = 跳過 diff，唔影響主輸出）----
     base = {}
-    if Path(args.baseline).exists():
+    if args.baseline and Path(args.baseline).exists():
         base = load_baseline(Path(args.baseline))
-    else:
+        print(f"[export] baseline: {args.baseline}")
+    elif args.baseline:
         print(f"[export] baseline 唔存在（{args.baseline}）→ 跳過 diff")
+    else:
+        print("[export] 冇 --baseline → 跳過 diff（舊檔可由 GitHub archive raw URL 取得）")
     rows, cats = [], {}
     for abbr in base:
         if abbr not in data:
