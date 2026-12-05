@@ -6,7 +6,7 @@ import 'react-calendar/dist/Calendar.css'
 import { formatReadingPlanFull } from '@/lib/chineseBibleAbbreviations'
 import { createClient } from '@/lib/supabase/client'
 import { getBooksMeta, type BookMeta } from '@/lib/bible/lookup'
-import { generateReadingPlan } from '@/lib/bible/planGenerator'
+import { planForReadingDay } from '@/lib/bible/todayRefs'
 import { celebrate } from '@/lib/confetti'
 import {
   markDayCompleteBatch,
@@ -61,8 +61,10 @@ function buildPlan(
   enrollment: Enrollment,
   books: BookMeta[],
 ): Map<string, string[]> {
-  // Delegate to the shared plan generator — handles all reading_order modes.
-  return generateReadingPlan(enrollment, books, 400)
+  // Delegate to the shared plan (planForReadingDay) — handles all reading_order
+  // modes at the same derived horizon as the dashboard and catch-up card. The
+  // old hardcoded 400 hid a sequential plan's NT half from the calendar.
+  return planForReadingDay(enrollment, books, dateToHKDateString(new Date()))
 }
 
 export default function CalendarPage() {

@@ -21,9 +21,7 @@ import { getChapter, loadBible, type BookMeta } from '@/lib/bible/lookup'
 import { celebrate } from '@/lib/confetti'
 import { readingDate } from '@/lib/readingDate'
 import { fetchAllReadingSessions } from '@/lib/readingSessionsScan'
-import { generateReadingPlan } from '@/lib/bible/planGenerator'
 import {
-  horizonForToday,
   planRefDates,
   todayRequiredRefs as todayRequiredRefsOf,
 } from '@/lib/bible/todayRefs'
@@ -660,8 +658,13 @@ export default function ReadPage() {
   // the dashboard and calendar. Looking the chapters up in the plan gives the
   // date each one was actually scheduled for, which is the date the record
   // belongs to. Unrecognised chapters get null and fall back to today's date.
+  // No horizon argument: planRefDates sizes it from the plan itself
+  // (horizonForPlan). The old hardcoded 400 left every chapter past day 400 —
+  // i.e. a sequential plan's whole NT half — unmapped, so markDayCompleteBatch
+  // booked the entire catch-up queue against today and the missed days stayed
+  // unread on the dashboard and calendar.
   const refDates = useMemo(
-    () => planRefDates(enrollment, books, 400),
+    () => planRefDates(enrollment, books),
     [enrollment, books],
   )
 
@@ -1827,7 +1830,7 @@ export default function ReadPage() {
                   left the banner claiming 「已完成：歌羅西書 2」 and silently
                   hiding the other nineteen. Show the whole day instead. */}
               {todayRequiredRefs.length > 0
-                ? `${todayRequiredRefs.length}章 · ${summariseRuns(todayRequiredRefs, 3)}`
+                ? `${todayRequiredRefs.length}章 · ${summariseRuns(todayRequiredRefs)}`
                 : todaySession.chapter_ref}
             </div>
           ) : (
@@ -1855,7 +1858,7 @@ export default function ReadPage() {
                     The run form answers the actual question: where do I start,
                     where do I stop. */}
                 {todayRequiredRefs.length > 0 &&
-                  ` · ${summariseRuns(todayRequiredRefs, 3)}`}
+                  ` · ${summariseRuns(todayRequiredRefs)}`}
               </div>
             )
           )}

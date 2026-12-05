@@ -4,10 +4,8 @@ import { summariseRuns } from '@/lib/refRange'
 import { useMemo, useState } from 'react'
 import { reanchorPlan } from '@/lib/catchupActions'
 import { readingDate, addDays, daysBetween } from '@/lib/readingDate'
-import {
-  generateReadingPlan,
-  type EnrollmentLite,
-} from '@/lib/bible/planGenerator'
+import { type EnrollmentLite } from '@/lib/bible/planGenerator'
+import { planForReadingDay } from '@/lib/bible/todayRefs'
 import type { BookMeta } from '@/lib/bible/lookup'
 import {
   analyseCatchUp,
@@ -43,6 +41,13 @@ interface Props {
   enrollment: EnrollmentLite & { id: string; chapters_per_day: number }
   books: BookMeta[]
   completedDates: string[]
+  /** Every chapter_ref in this enrollment's reading_sessions (the dashboard
+      already selects it — no extra query). When present the analysis compares
+      the plan against the ledger CHAPTER BY CHAPTER, so a day whose sessions
+      hold the wrong chapters (an ahead-of-plan write booked yesterday's date)
+      still contributes the chapters that day actually owes. Omitted, the old
+      date-based behaviour is unchanged. */
+  completedRefs?: string[]
 }
 
 const D = (s: string) =>
@@ -165,7 +170,12 @@ function ConfirmDialog({
   )
 }
 
-export function CatchUpCard({ enrollment, books, completedDates }: Props) {
+export function CatchUpCard({
+  enrollment,
+  books,
+  completedDates,
+  completedRefs,
+}: Props) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState<{
@@ -182,22 +192,44 @@ export function CatchUpCard({ enrollment, books, completedDates }: Props) {
   // The plan is a pure function of the enrollment, so it is built once and
   // shared: the analysis walks it, and the catch-up card reads today's own
   // chapters straight off it.
+  //
+  // planForReadingDay sizes the horizon from the plan itself (gap behind +
+  // slack + full plan length). The old hardcoded 400 truncated exactly the
+  // readers this card exists for: a sequential OT-then-NT plan's NT half sits
+  // past day 400, so it analysed as on_track with zero NT chapters visible.
   const plan = useMemo(
     () =>
       books.length === 0
         ? new Map<string, string[]>()
-        : generateReadingPlan(enrollment, books, 400),
-    [enrollment, books],
+        : planForReadingDay(enrollment, books, today),
+    [enrollment, books, today],
   )
   const planFor = (d: string): string[] => plan.get(d) ?? []
+
+  // Chapter ledger from the sessions the dashboard already fetched. A
+  // date_local is evidence SOMETHING was read that day, not that the PLAN's
+  // chapters for that day were — a reader who ran ahead had today's lesson
+  // booked against yesterday, which left yesterday's own chapters in no session
+  // at all and permanently un-offered. Passing the ledger makes the analysis
+  // subtract read chapters individually instead of closing whole days.
+  const completedRefSet = useMemo(
+    () => (completedRefs ? new Set(completedRefs) : undefined),
+    [completedRefs],
+  )
 
   const analysis = useMemo<CatchUpCase>(
     () =>
       books.length === 0
         ? { kind: 'on_track' }
-        : analyseCatchUp(enrollment.started_at, today, completedDates, planFor),
+        : analyseCatchUp(
+            enrollment.started_at,
+            today,
+            completedDates,
+            planFor,
+            completedRefSet,
+          ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [enrollment, books, completedDates, today],
+    [enrollment, books, completedDates, completedRefSet, today],
   )
 
   // The chapters this anchor is actually about — the run of days being
@@ -206,7 +238,7 @@ export function CatchUpCard({ enrollment, books, completedDates }: Props) {
   // plan's remainder, so it answered no question the reader had.
   const anchorRefs: string[] = useMemo(() => {
     if (!pending || books.length === 0) return []
-    const plan = generateReadingPlan(enrollment, books, 400)
+    // Same shared plan as the analysis above — same horizon, same schedule.
     const out: string[] = []
     // The anchor is ONE day — the chapters that day was supposed to read, which
     // is where reading resumes. Multiplying it by behindDays (the old code, for
@@ -240,12 +272,14 @@ export function CatchUpCard({ enrollment, books, completedDates }: Props) {
     // the anchor day, so it showed 「今日：創 1 – …」 for a schedule whose day
     // 273 would be today's — the dialog described a different plan from the one
     // the write produced, which is the only thing a confirmation must never do.
-    const plan = generateReadingPlan(
+    // planForReadingDay on the REBUILT enrollment: the new plan's own length
+    // sizes the lookup, exactly as the write will generate it.
+    const preview = planForReadingDay(
       { ...rebuilt, started_at: today },
       books,
-      400,
+      today,
     )
-    return plan.get(readingDate()) ?? []
+    return preview.get(readingDate()) ?? []
   }
 
   const applyAnchor = async (target: {

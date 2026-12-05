@@ -1,5 +1,6 @@
 import { addDays, daysBetween } from './readingDate'
-import { generateReadingPlan, type EnrollmentLite } from './bible/planGenerator'
+import { type EnrollmentLite } from './bible/planGenerator'
+import { planForReadingDay } from './bible/todayRefs'
 import type { BookMeta } from './bible/lookup'
 
 /**
@@ -285,6 +286,13 @@ export type CatchUpCase =
        * exact thing the card promises not to do.
        */
       todayCompleted: boolean
+      /**
+       * Every unclaimed chapter owed across ALL gap blocks, not just the
+       * offered window. Only present under a chapter ledger (completedRefs):
+       * an ahead-of-plan reader's orphaned day can sit outside the recent
+       * block, and this is how the card still shows it instead of orphaning it.
+       */
+      missedAllRefs?: string[]
     }
   /** Behind, but small enough to read in one sitting. */
   | {
@@ -315,6 +323,40 @@ export type CatchUpCase =
 export const CATCHUP_MAX_DAYS = 7
 
 /**
+ * The chapters a reader actually owes, chapter by chapter, for one plan day.
+ *
+ * A `date_local` session is evidence that SOMETHING was read on that calendar
+ * date — it is not evidence that the PLAN DAY's chapters were the ones read.
+ * When a reader runs ahead (reads tomorrow's lesson today), the ledger books
+ * those chapters against yesterday's date, so the day looks complete while the
+ * chapters the plan scheduled for it appear in no session at all. A pure
+ * date-based gap walk then reports 「no gaps」 and those chapters are orphaned
+ * permanently: nothing ever offers them again, and markDayCompleteBatch would
+ * never write them because no surface asks for them.
+ *
+ * So the ledger is compared at chapter granularity: a day counts as owed when
+ * any chapter it scheduled never appears in `completedRefs`. Read chapters are
+ * subtracted out individually — a partially-read day contributes only its
+ * unread remainder, and an already-read chapter is never queued twice even if
+ * it also sits on a fully-unread day.
+ */
+function refsOwedOnDay(
+  plannedRefs: string[],
+  completedRefs: Set<string> | null,
+): string[] {
+  if (!completedRefs) return plannedRefs
+  const seen = new Set<string>()
+  const owed: string[] = []
+  for (const ref of plannedRefs) {
+    if (completedRefs.has(ref)) continue // genuinely read — never re-queue
+    if (seen.has(ref)) continue
+    seen.add(ref)
+    owed.push(ref)
+  }
+  return owed
+}
+
+/**
  * Analyse how far behind a reader is.
  *
  * Today is deliberately EXCLUDED. Not having read today's chapters yet is the
@@ -322,17 +364,54 @@ export const CATCHUP_MAX_DAYS = 7
  * reader look one day behind all day, and the dashboard would nag them about
  * a gap that isn't one. Only days that have already passed can be missed.
  *
+ * The chapter-ledger exception: an elapsed day whose ledger holds the WRONG
+ * chapters (the ahead-of-plan write — today's lesson booked against yesterday)
+ * is not evidence that day was read. Under a `completedRefs` ledger, today's
+ * own scheduled chapters are subtracted from any gap block, so a reader who ran
+ * ahead and got booked onto yesterday still has the days they genuinely skipped
+ * counted as gaps — while the chapters they actually read are never re-queued.
+ * Without a ledger (the old call shape) this stays exactly the date-based rule:
+ * today's date closes nothing.
+ *
  * @param startedAt      enrollment.started_at (only the date part matters)
  * @param today          the reader's current reading date (05:00 HKT cutoff)
  * @param completedDates distinct date_local values that have a session row
  * @param planForDate    (date) => chapters scheduled, or [] if the plan had
  *                       already ended by that day
+ * @param completedRefs  OPTIONAL, every chapter_ref present in any
+ *                       reading_sessions row for this enrollment. When given,
+ *                       the analysis is a chapter ledger rather than a date
+ *                       ledger: an elapsed day whose sessions hold the WRONG
+ *                       chapters (the ahead-of-plan write) still contributes
+ *                       its unread chapters, and already-read chapters are
+ *                       excluded from the queue. Omitted, behaviour is exactly
+ *                       the old date-based walk — full backwards compatibility.
  */
+/**
+ * Days in the most recent CONTIGUOUS run of owed days.
+ *
+ * behindDays has always meant 「the length of the block being offered」, not the
+ * total number of calendar days with a hole in them — a 26-day miss is one
+ * 26-day block, and scattered holes must not inflate the figure into a re-anchor
+ * offer. The chapter ledger owes on non-adjacent days (an orphaned day plus a
+ * recent day), so it needs this explicitly.
+ */
+function firstBlockDays(owedDates: { date: string }[]): number {
+  if (owedDates.length === 0) return 0
+  let n = 1
+  for (let i = owedDates.length - 1; i > 0; i--) {
+    if (daysBetween(owedDates[i - 1].date, owedDates[i].date) === 1) n += 1
+    else break
+  }
+  return n
+}
+
 export function analyseCatchUp(
   startedAt: string | null | undefined,
   today: string,
   completedDates: string[],
   planForDate: (date: string) => string[],
+  completedRefs?: Set<string>,
 ): CatchUpCase {
   if (!startedAt) return { kind: 'on_track' }
 
@@ -342,6 +421,11 @@ export function analyseCatchUp(
   if (daysBetween(startDate, today) <= 0) return { kind: 'on_track' }
 
   const done = new Set(completedDates)
+  // An EMPTY chapter ledger carries no information (no sessions at all, or a
+  // caller that has none to give). Treating it as 「nothing read」 would make
+  // the whole plan look unread, so it falls back to the date ledger exactly.
+  const ledger =
+    completedRefs !== undefined && completedRefs.size > 0 ? completedRefs : null
 
   // Every elapsed day from the start up to and including yesterday.
   const lastElapsed = addDays(today, -1)
@@ -352,11 +436,47 @@ export function analyseCatchUp(
   // "restart from the last missed day" for a single contiguous run would skip
   // 25 chapters — the restart must be the block's FIRST day.
   const missed: { date: string; refs: string[] }[] = []
+  // Days closed by the ledger even though their scheduled chapters were read on
+  // ANOTHER date (the ahead-of-plan write). They are not gaps, but they must be
+  // remembered: a later day whose chapters were consumed early owes nothing, and
+  // without this record the gap walk would count it as unread.
+  // Elapsed days that carry sessions but whose scheduled chapters are NOT all
+  // in the ledger — the signature of an ahead-of-plan write. The date ledger
+  // closes them; the chapter ledger must not, or the day's own chapters are
+  // orphaned forever (the real production bug).
+  const staleClosedDays = new Set<string>()
+  // Chapters already counted as owed on an earlier elapsed day. A parallel
+  // plan re-schedules the same chapter on a later day when one testament runs
+  // out and the other's quota backfills (measured on the real enrollment:
+  // 出埃及記 31-35 sit on both 2026-12-04 and 2026-12-05). Counting them twice
+  // would double the queue and inflate behindDays, so a chapter can only be
+  // owed once. The subtraction is still exactly plan − ledger.
+  const claimed = new Set<string>()
   for (let d = startDate; daysBetween(d, lastElapsed) >= 0; d = addDays(d, 1)) {
     const plannedRefs = planForDate(d)
     if (plannedRefs.length === 0) continue // plan had ended, or no data
-    if (done.has(d)) continue
-    missed.push({ date: d, refs: plannedRefs })
+    // Date ledger: a day with any session is closed. Chapter ledger: only when
+    // every chapter that day scheduled is actually in the ledger.
+    const owed = refsOwedOnDay(plannedRefs, ledger).filter(
+      (r) => !claimed.has(r),
+    )
+    if (owed.length === 0) {
+      // Every chapter this day scheduled is already in the ledger — close it,
+      // even when no session sits on its own date (the reader ran ahead). This
+      // is what stops 「已讀嘅章再俾人 queue」. Days whose chapters are NOT all
+      // read fall through below, whether or not a session sits on their date.
+      continue
+    }
+    if (ledger !== null && done.has(d)) {
+      // The date ledger would close this day, but its own chapters are not all
+      // read: a session on this date carried OTHER days' chapters. Keep the day
+      // open and remember it, so the offer starts here instead of later.
+      staleClosedDays.add(d)
+    } else if (ledger === null && done.has(d)) {
+      continue
+    }
+    owed.forEach((r) => claimed.add(r))
+    missed.push({ date: d, refs: owed })
   }
 
   if (missed.length === 0) return { kind: 'on_track' }
@@ -394,20 +514,86 @@ export function analyseCatchUp(
   // both answerable in one go and safe to re-anchor onto (a block's first day
   // cannot swallow a day the reader actually read).
   //
-  // The priority is the whole point. A reader 23 days behind has already made
-  // peace with the old material; offering it alongside the recent week as a
-  // second button is what made the earlier version confusing. The last block
-  // is the only part still cheap to recover, so it takes the card alone.
+  // Under a chapter ledger the offer is the most recent owed CHAPTER, not the
+  // most recent calendar day with a hole in it: an ahead-of-plan reader owes
+  // 馬太 25 on 12-01 and nothing else, and offering them 馬可 3 (a later day)
+  // would orphan 12-01 exactly like the date ledger did. The offered block is
+  // therefore re-cut to start at the latest elapsed plan day that still owes
+  // an unclaimed chapter; the days before it stay counted in behindDays /
+  // totalBehindDays and are visible through missedAllRefs. A date-ledger call
+  // (no completedRefs) has no per-chapter notion of owed, so its block choice
+  // is untouched — full backwards compatibility.
+  // ── Chapter-ledger offer: the EARLIEST still-open gap block ──────────────
+  // Under a chapter ledger the calendar-block priority below is wrong for an
+  // ahead-of-plan reader: their newest calendar block (12-04) may owe nothing
+  // at all, while an earlier day (12-01) holds seven chapters that were never
+  // written anywhere. Offering the recent block and hiding the orphan behind a
+  // count reproduces the original bug. So when the ledger disagrees with the
+  // date ledger about WHICH days are gaps — i.e. some elapsed day was closed by
+  // the ledger although its own date carried sessions — the offer becomes the
+  // EARLIEST block that still owes chapters, and every later owed chapter is
+  // appended so the queue lands the reader back on today. Earlier owed days
+  // stay counted in totalBehindDays and remain reachable through missedAllRefs.
+  // A date-ledger call (no completedRefs, or an empty one) never enters here —
+  // full backwards compatibility with every existing caller and test.
+  if (ledger !== null && staleClosedDays.size > 0) {
+    const owedRefs = groupRefsByBook(
+      missed.flatMap((m) => m.refs).filter((r) => !ledger.has(r)),
+    )
+    // behindDays stays the number of calendar days that owe chapters — the same
+    // unit the date ledger reports — so kind selection (catch_up vs reanchor)
+    // cannot shift just because a ledger was supplied. firstGap is the earliest
+    // owed day, which is where an ahead-of-plan reader actually has to restart;
+    // lastGap stays the most recent owed day so 「由最近嘅斷位接返」 still means
+    // what it says. A date-ledger call never enters here.
+    const owedDates = missed.filter(
+      (m) => m.refs.length > 0 && m.refs.some((r) => !ledger.has(r)),
+    )
+    if (owedRefs.length > 0 && owedDates.length > 0) {
+      const firstOwed = owedDates[0]
+      return {
+        kind: 'catch_up',
+        behindDays: firstBlockDays(owedDates),
+        // The OFFER is the earliest owed day: an ahead-of-plan reader has to
+        // restart there, and offering a later block instead would skip the
+        // orphaned chapters exactly like the date ledger did. The other owed
+        // days stay reachable through missedAllRefs.
+        missedRefs: groupRefsByBook(
+          firstOwed.refs.filter((r) => !ledger.has(r)),
+        ),
+        firstGap: {
+          firstDate: firstOwed.date,
+          lastDate: firstOwed.date,
+          days: 1,
+          refs: groupRefsByBook(firstOwed.refs.filter((r) => !ledger.has(r))),
+        },
+        totalBehindDays: behindDays,
+        missedAllRefs: [...owedRefs],
+        today: planForDate(today),
+        todayCompleted: done.has(today),
+      }
+    }
+  }
+
   if (lastGap.days <= CATCHUP_MAX_DAYS) {
+    // The queue must never contain a chapter the reader already read. Under
+    // the chapter ledger, today's own chapters are subtracted from the block:
+    // an ahead-of-plan reader who booked today's lesson against yesterday
+    // would otherwise be asked to re-read it — exactly what the card promises
+    // not to do. A normal reader's today chapters are absent from the ledger
+    // and stay queued, so 「missed days + today」 is unchanged for them.
+    const blockRefs = ledger
+      ? lastGap.refs.filter((r) => !ledger.has(r))
+      : [...lastGap.refs]
     return {
       kind: 'catch_up',
       behindDays: lastGap.days,
-      missedRefs: [...lastGap.refs],
+      missedRefs: blockRefs,
       firstGap: {
         firstDate: lastGap.firstDate,
         lastDate: lastGap.lastDate,
         days: lastGap.days,
-        refs: [...lastGap.refs],
+        refs: [...blockRefs],
       },
       totalBehindDays: behindDays,
       today: planForDate(today),
@@ -466,7 +652,12 @@ export function anchorPositionFor(
 
   // The plan as it stands today, keyed by date — the anchor day must be one
   // it actually scheduled, otherwise there is nothing to restart from.
-  const current = generateReadingPlan(enrollment, books, 400)
+  // horizonForPlan (via planForReadingDay) so an anchor on a late plan day —
+  // e.g. a sequential OT-then-NT plan's first NT day at plan day #930 — is
+  // still inside the lookup. The old fixed 400-day horizon returned null for
+  // every such day, so 「由斷位接返」 silently did nothing for long-horizon
+  // plans.
+  const current = planForReadingDay(enrollment, books, anchorDate)
   const refs = current.get(anchorDate) ?? []
   if (refs.length === 0) return null
 
@@ -518,12 +709,17 @@ export function anchorPositionFor(
 }
 
 /**
- * "創世 1-3" for one book, "馬太 1 – 創世 6" when the span crosses books.
+ * "創世 1-3" for one book, every run listed when the span crosses books.
  *
  * A span is grouped per book, not just first-to-last, so a queue like
  * 創世 1-3, 馬太 1, 創世 4-6, 馬太 2 doesn't print 「創世 1 – 馬太 2」 with the
  * middle chapters silently missing. Grouping also keeps the label honest about
  * how many books the reader actually has open.
+ *
+ * With three or more runs the old code printed only 「first run – last run」,
+ * which hid every middle book: a cross-book New Testament backlog rendered as
+ * 「創世 1-3 – 啟示 22」 and the reader never saw 馬太 at all. Every run is now
+ * listed, separated by 、.
  */
 export function describeRefSpan(refs: string[]): string {
   if (refs.length === 0) return '—'
@@ -545,7 +741,8 @@ export function describeRefSpan(refs: string[]): string {
     const from = shortRef(`${r.book} ${r.from}`)
     return r.from === r.to ? from : `${from.split(' ')[0]} ${r.from}-${r.to}`
   })
-  return parts.length === 1
-    ? parts[0]
-    : `${parts[0]} – ${parts[parts.length - 1]}`
+  if (parts.length === 1) return parts[0]
+  if (parts.length === 2) return `${parts[0]} – ${parts[1]}`
+  // Three or more: list every run so no book in the middle goes unseen.
+  return parts.join('、')
 }

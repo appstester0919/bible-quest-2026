@@ -12,6 +12,7 @@ import {
   describeRefSpan,
   FINISHED_BOOK_INDEX,
 } from '../readingProgress'
+import { horizonForPlan, planRefDates } from '../bible/todayRefs'
 import bibleData from '../../public/bible-data.json'
 
 const books = getBooksMeta(bibleData as never)
@@ -831,5 +832,146 @@ describe('BUG: 66 被 DB CHECK constraint 擋住，成個 UPDATE 失敗', () => 
     // chapter short of done and must still be read.
     const p = rebuildWith(65, 21)
     expect(p.get('2026-10-06')!.some((r) => r.startsWith('啟示錄'))).toBe(true)
+  })
+})
+
+describe('regression: a long sequential OT-then-NT plan is visible past day 400', () => {
+  // The reported bug. A one-chapter-a-day ot_then_nt plan started 2025-06-01
+  // puts its first NT day (馬太 1) on plan day ~930 (2027-12-17). With the old
+  // hardcoded 400-day horizon the whole NT half was outside the generated plan:
+  // zero NT chapters visible, and the catch-up surfaces could not see them.
+  const LONG: EnrollmentLite & { id: string; chapters_per_day: number } = {
+    id: 'long-sequential',
+    scope: 'nt_ot',
+    chapters_per_day: 1,
+    reading_order: 'ot_then_nt',
+    started_at: '2025-06-01T00:00:00.000Z',
+    start_book_index: 0,
+    start_chapter: 1,
+    ot_start_book_index: 0,
+    ot_start_chapter: 1,
+    nt_start_book_index: 39,
+    nt_start_chapter: 1,
+  }
+  const today = '2026-10-07'
+  // horizonForPlan now sizes the lookup from the plan itself; assert the
+  // derived horizon actually reaches past day 400 and contains today.
+  it('horizonForPlan covers today AND the whole sequential plan', () => {
+    const h = horizonForPlan(LONG, books, today)
+    expect(h).toBeGreaterThan(400)
+    const plan = generateReadingPlan(LONG, books, h)
+    expect(plan.has(today)).toBe(true)
+    // The NT half is present: 260 NT chapters scheduled.
+    const ntRefs = [...plan.values()]
+      .flat()
+      .filter(
+        (r) => (books.find((b) => r.startsWith(b.name))?.index ?? -1) >= 39,
+      )
+    expect(ntRefs.length).toBe(260)
+    // The first NT day is real and far past the old horizon.
+    const firstNTDay = [...plan.entries()].find(([, refs]) =>
+      refs.some(
+        (r) => (books.find((b) => r.startsWith(b.name))?.index ?? -1) >= 39,
+      ),
+    )?.[0]
+    expect(firstNTDay).toBe('2027-12-17')
+  })
+
+  it('the catch-up analysis is NOT on_track and the missed days carry real chapters', () => {
+    const plan = generateReadingPlan(
+      LONG,
+      books,
+      horizonForPlan(LONG, books, today),
+    )
+    // Reader did everything from 2025-06-01 up to 2026-10-04; missed 10-05/06.
+    const done = [...plan.keys()].filter((d) => d < '2026-10-05')
+    const a = analyseCatchUp(
+      LONG.started_at!,
+      today,
+      done,
+      (d) => plan.get(d) ?? [],
+    )
+    expect(a.kind).not.toBe('on_track')
+    if (a.kind === 'on_track') return
+    // The missed days are inside the plan and each carries its scheduled chapter.
+    expect(a.missedRefs.length).toBeGreaterThan(0)
+    const gap = a.firstGap
+    expect(gap.days).toBeGreaterThan(0)
+    expect(gap.refs.length).toBeGreaterThan(0)
+  })
+
+  it('anchorPositionFor resolves an anchor past the old day-400 wall', () => {
+    // 2027-12-17 is plan day ~930 — the first NT day. The old fixed 400 horizon
+    // returned null here, so 「由斷位接返」 silently did nothing.
+    const pos = anchorPositionFor(LONG, books, '2027-12-17')
+    expect(pos).not.toBeNull()
+    expect(pos!.primary.book_index).toBe(39) // 馬太
+    expect(pos!.primary.chapter).toBe(1)
+  })
+
+  it('planRefDates maps a late-plan NT chapter to its real date, not null', () => {
+    const map = planRefDates(LONG, books)
+    expect(map.get('馬太福音 1')).toBe('2027-12-17')
+  })
+})
+
+describe('regression: a cross-book catch-up queue never loses a chapter or a book', () => {
+  // The reader's complaint in display terms: with 3+ book runs the span label
+  // printed 「first – last」 and hid every middle book. The queue itself must
+  // be complete: every chapter scheduled on the missed days plus today.
+  const E: EnrollmentLite & { id: string; chapters_per_day: number } = {
+    id: 'queue-completeness',
+    scope: 'nt_ot',
+    chapters_per_day: 4,
+    reading_order: '2-4',
+    started_at: '2026-06-23T00:00:00.000Z',
+    nt_start_book_index: 42, // 使徒行傳
+    nt_start_chapter: 21,
+    ot_start_book_index: 5, // 創世記... index 5 = 申命記? assert via names below
+    ot_start_chapter: 1,
+  }
+  const today = '2026-10-06'
+  const missed = ['2026-10-03', '2026-10-04', '2026-10-05']
+  const plan = generateReadingPlan(E, books, horizonForPlan(E, books, today))
+  const at = (d: string) => plan.get(d) ?? []
+  const done = [...plan.keys()].filter((d) => d < today && !missed.includes(d))
+
+  it('every chapter scheduled on the missed days plus today appears in the queue', () => {
+    const a = analyseCatchUp(E.started_at!, today, done, at)
+    if (a.kind !== 'catch_up') throw new Error('expected catch_up')
+    const queue = [...a.missedRefs, ...a.today]
+    const expected = [...missed, today].flatMap(at)
+    const missing = expected.filter((r) => !queue.includes(r))
+    expect(missing).toEqual([])
+    expect(queue).toHaveLength(expected.length)
+    // No duplicates.
+    expect(new Set(queue).size).toBe(queue.length)
+  })
+
+  it('the NT count in the queue matches the plan days it covers', () => {
+    const a = analyseCatchUp(E.started_at!, today, done, at)
+    if (a.kind !== 'catch_up') throw new Error('expected catch_up')
+    const queue = [...a.missedRefs, ...a.today]
+    const isNT = (r: string) =>
+      (books.find((b) => r.startsWith(b.name))?.index ?? -1) >= 39
+    const expectedNT = [...missed, today].flatMap(at).filter(isNT).length
+    expect(queue.filter(isNT).length).toBe(expectedNT)
+    // Whatever the plan scheduled on those four days, the queue holds exactly
+    // that many chapters and that many NT chapters — never a silently dropped
+    // book or day. (Measured here: 18 missed + 6 today = 24; these particular
+    // '2-4' OT-primary days carry no NT chapters.)
+    expect(expectedNT).toBe(0)
+    expect(queue.length).toBe([...missed, today].flatMap(at).length)
+  })
+
+  it('describeRefSpan lists all three-or-more runs instead of hiding the middle', () => {
+    const span = describeRefSpan([
+      '創世記 1',
+      '創世記 2',
+      '創世記 3',
+      '馬太福音 1',
+      '啟示錄 22',
+    ])
+    expect(span).toBe('創世 1-3、馬太 1、啟示 22')
   })
 })

@@ -44,8 +44,15 @@ export function formatRun(r: ChapterRun): string {
  * Runs as display text, with a middle-ellipsis guard so a very long catch-up
  * never becomes its own unreadability: at most `maxRuns` runs are shown, the
  * middle is elided, and the chapter count is repeated at the end.
+ *
+ * The default is deliberately generous (12). The old default of 3 elided whole
+ * BOOK runs: a catch-up spanning 馬太福音 → 出埃及記 → 馬可福音 rendered as
+ * 「馬太福音 1-2 … 馬可福音 1-2」 and the middle book vanished from the label
+ * altogether — the reader saw no sign of the chapters waiting for them. A run
+ * already compresses a whole book into 「出埃及記 11-15」, so the run count is
+ * small in practice and eliding it buys almost nothing.
  */
-export function summariseRuns(refs: string[], maxRuns = 3): string {
+export function summariseRuns(refs: string[], maxRuns = 12): string {
   const runs = runsOf(refs)
   if (runs.length === 0) return ''
   if (runs.length <= maxRuns) return runs.map(formatRun).join('、')

@@ -5,7 +5,7 @@ import { createClient } from '@/lib/supabase/client'
 import { useRouter } from 'next/navigation'
 import { getBooksMeta, type BookMeta } from '@/lib/bible/lookup'
 import { getRequiredDays, type Scope } from '@/lib/bible/scope'
-import { generateReadingPlan } from '@/lib/bible/planGenerator'
+import { planForReadingDay } from '@/lib/bible/todayRefs'
 import {
   getMyGroupDashboardData,
   approveJoinRequest,
@@ -100,7 +100,10 @@ function computeTodayHref(
   books: BookMeta[],
 ): string {
   if (!enrollment || books.length === 0) return '#'
-  const planMap = generateReadingPlan(enrollment, books, 730)
+  // Same shared plan as the today-count below and the calendar — one horizon,
+  // derived from the plan itself. The old 730 here vs 400 at line ~283 meant
+  // the 今日功課 link could point at a schedule the count card didn't show.
+  const planMap = planForReadingDay(enrollment, books, readingDate())
   const hkt = readingDate()
   const todayRefs = planMap.get(hkt) ?? []
   if (todayRefs.length === 0) return '#'
@@ -277,11 +280,14 @@ export default function DashboardPage() {
 
         // Count today's refs for display
         if (!error && enrollmentsData && booksMeta.length > 0) {
-          // Use shared plan generator so all views (dashboard / calendar / lesson card)
-          // see the SAME chapter schedule — especially for nt_ot plans with
-          // parallel / nt_then_ot / ot_then_nt reading orders.
-          const planMap = generateReadingPlan(enrollmentsData, booksMeta, 400)
+          // Use the shared plan (planForReadingDay) so all views — dashboard's
+          // today link/count, calendar, catch-up card — see the SAME chapter
+          // schedule at the SAME derived horizon, especially for nt_ot plans
+          // with parallel / nt_then_ot / ot_then_nt reading orders. The old
+          // hardcoded 400 truncated a sequential plan's NT half (plan day ~930)
+          // and disagreed with computeTodayHref's own 730.
           const hkt = readingDate()
+          const planMap = planForReadingDay(enrollmentsData, booksMeta, hkt)
           setTodayRefsCount((planMap.get(hkt) ?? []).length)
           setTotalPlanDays(planMap.size)
         }
@@ -572,6 +578,11 @@ export default function DashboardPage() {
             completedDates={Array.from(
               new Set(sessions.map((s) => s.date_local)),
             )}
+            // Same sessions, same SELECT — the chapter ledger. The card needs
+            // it because date_local alone cannot tell whether a plan day's own
+            // chapters were the ones actually read (an ahead-of-plan write
+            // books tomorrow's lesson onto today and orphans today's chapters).
+            completedRefs={sessions.map((s) => s.chapter_ref)}
           />
         )}
 

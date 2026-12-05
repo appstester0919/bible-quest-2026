@@ -272,8 +272,29 @@ describe('a multi-day queue reads one book straight through', () => {
 
   it('labels a cross-book span as first run – last run, not first – last chapter', () => {
     // The old label printed 「創世 1 – 馬太 2」 for this queue, which silently
-    // hid 創世 4-6 behind the dash.
+    // hid 創世 4-6 behind the dash. Two runs render as one en-dash span; three
+    // or more list every run (see the describeRefSpan 3+ runs test).
     expect(describeRefSpan(twoDayQueue)).toBe('馬太 1-2 – 創世 1-6')
+  })
+
+  it('never elides a middle book from the summary', () => {
+    // The real catch-up shape: NT run, OT run, then the next NT book. With the
+    // old default (3 runs) the middle book disappeared from the label, so the
+    // reader saw no sign of the chapters waiting for them.
+    const refs = [
+      '馬太福音 1',
+      '馬太福音 2',
+      '出埃及記 1',
+      '出埃及記 2',
+      '出埃及記 3',
+      '馬可福音 1',
+      '馬可福音 2',
+    ]
+    const s = summariseRuns(refs)
+    expect(s).toContain('馬太福音')
+    expect(s).toContain('出埃及記')
+    expect(s).toContain('馬可福音')
+    expect(s).not.toContain('…')
   })
 
   it('analyseCatchUp hands back an already-grouped backlog', () => {
