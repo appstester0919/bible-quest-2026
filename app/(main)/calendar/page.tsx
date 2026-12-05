@@ -7,6 +7,7 @@ import { formatReadingPlanFull } from '@/lib/chineseBibleAbbreviations'
 import { createClient } from '@/lib/supabase/client'
 import { getBooksMeta, type BookMeta } from '@/lib/bible/lookup'
 import { planForReadingDay } from '@/lib/bible/todayRefs'
+import { planDayStatuses } from '@/lib/planDayStatus'
 import { celebrate } from '@/lib/confetti'
 import {
   markDayCompleteBatch,
@@ -138,18 +139,38 @@ export default function CalendarPage() {
   }, [enrollment, books])
 
   const completedDays = useMemo(() => {
-    // Defensive: only count sessions for the CURRENT enrollment. If somehow
-    // stale sessions from a previous enrollment leak into state (e.g. after
-    // a redesign where the user navigated quickly between pages), filter them
-    // out here so the progress count stays accurate.
-    const set = new Set<string>()
+    // Chapter granularity, via the SAME resolver the dashboard catch-up card
+    // and the read page use (lib/planDayStatus). The old rule closed a day as
+    // soon as ANY session carried its date_local — but a date_local is only
+    // evidence SOMETHING was read that day. When a reader runs ahead
+    // (markDayCompleteBatch books 12-02's chapters against 12-01), the date
+    // ledger marked 12-01 done while its own chapters — 馬太 25,26 + 出埃及記
+    // 11-15 on the real account — sat in no session at all, and the tile
+    // showed a day finished that was never read.
+    //
+    // A day now counts complete only when EVERY ref the plan scheduled for it
+    // appears in the ledger. Clicking 「標記完成」 still works unchanged:
+    // markDayCompleteBatch (lib/actions.ts) writes that day's own refs into
+    // reading_sessions with its date_local, so the chapter ledger sees them and
+    // the day closes immediately after the button.
+    //
+    // Defensive: only count sessions for the CURRENT enrollment — stale rows
+    // from a previous plan must not close this plan's days.
+    if (!enrollment) return new Set<string>()
+    const completedRefs = new Set<string>()
     sessions.forEach((s) => {
       if (enrollment && s.enrollment_id === enrollment.id) {
-        set.add(s.date_local)
+        completedRefs.add(s.chapter_ref)
       }
     })
-    return set
-  }, [sessions, enrollment])
+    const startDate = (enrollment.started_at ?? '').split('T')[0]
+    if (!startDate) return new Set<string>()
+    return new Set(
+      planDayStatuses(plan, startDate, hktToday, completedRefs)
+        .filter((day) => day.completed)
+        .map((day) => day.date),
+    )
+  }, [sessions, enrollment, plan, hktToday])
 
   const tileContent = useCallback(
     ({ date }: { date: Date }) => {

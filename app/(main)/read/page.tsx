@@ -9,6 +9,8 @@ import {
   type CSSProperties,
 } from 'react'
 import { summariseRuns } from '@/lib/refRange'
+import { formatOwedDayLine } from '@/lib/planDayStatus'
+import { formatReadingPlanFull } from '@/lib/chineseBibleAbbreviations'
 import { createClient } from '@/lib/supabase/client'
 import {
   markDayCompleteBatch,
@@ -25,6 +27,7 @@ import {
   planRefDates,
   todayRequiredRefs as todayRequiredRefsOf,
 } from '@/lib/bible/todayRefs'
+import { isListModeActive, parseRefQueue } from '@/lib/readListMode'
 
 // ─── Bible Read Aloud color scheme ─────────────────────────────────────────
 /**
@@ -396,6 +399,16 @@ export default function ReadPage() {
   const [isCompleting, setIsCompleting] = useState(false)
   // Auto-load refs from URL (?today=1&refs=創 1,創 2)
   const [autoLoadedRefs, setAutoLoadedRefs] = useState<string[] | null>(null)
+  // The URL-supplied refs are an EXPLICIT CHAPTER LIST (the dashboard's
+  // catch-up href): the queue must contain exactly those chapters in exactly
+  // that order, and 「顯示經文」 must not re-expand them into a range. See
+  // listMode below and the guard in handleDisplay.
+  const [refsListOrder, setRefsListOrder] = useState<string[] | null>(null)
+  // True once the reader touches the book/chapter picker. List mode is only a
+  // DEFAULT for the URL's chapter list — it must never disable the manual
+  // picker, or a reader who arrived from the catch-up link could no longer
+  // choose any other range on this page.
+  const [manualSelection, setManualSelection] = useState(false)
 
   // Load data
   useEffect(() => {
@@ -456,7 +469,11 @@ export default function ReadPage() {
             .split(',')
             .map((r) => r.trim())
             .filter(Boolean)
-          if (refList.length > 0) setAutoLoadedRefs(refList)
+          if (refList.length > 0) {
+            setAutoLoadedRefs(refList)
+            // Remember the EXACT order for list mode (see refsListOrder).
+            setRefsListOrder(refList)
+          }
         }
       }
 
@@ -477,6 +494,41 @@ export default function ReadPage() {
     fetchData()
   }, [router])
 
+  // ── Explicit chapter-list mode ───────────────────────────────────────────
+  // Whenever the URL carries refs (the dashboard's catch-up href always
+  // does — one line per owed day, then today), those refs ARE the reading
+  // list: a flat set of exact 「書 章」 chapters. The queue gets exactly them,
+  // in that order, and handleDisplay must not re-expand first-ref → last-ref
+  // across books — that silently loads chapters the plan never scheduled
+  // (a 馬可 1 → 出埃及記 35 href used to load every book between them).
+  const listMode =
+    refsListOrder !== null && refsListOrder.length > 0 && !manualSelection
+
+  // List mode is only honoured while the picker still holds the URL's own
+  // endpoints. The moment the reader changes the selection — including
+  // toggling range mode OFF, which clears the end half — the page must go
+  // back to normal behaviour, otherwise 「顯示經文」 becomes a no-op and the
+  // reader can read nothing but the catch-up list. The decision itself lives
+  // in lib/readListMode.ts so it is unit-tested, not just mirrored here.
+  const listActive = useMemo(
+    () =>
+      isListModeActive(
+        refsListOrder,
+        books,
+        { startBook, startChapter, endBook, endChapter },
+        manualSelection,
+      ),
+    [
+      refsListOrder,
+      books,
+      startBook,
+      startChapter,
+      endBook,
+      endChapter,
+      manualSelection,
+    ],
+  )
+
   // Auto-load today's reading from URL params once books are available.
   // Queue-based: refs may span multiple books (e.g. NT+OT parallel plan),
   // so we expand the entire refs array into a chapter queue, NOT a start/end range.
@@ -484,19 +536,9 @@ export default function ReadPage() {
     if (!autoLoadedRefs || books.length === 0 || chapters.length > 0) return
     console.log('[read] auto-loading:', autoLoadedRefs)
 
-    // Expand refs into per-chapter queue (handles cross-book ranges)
-    const queue: { book: BookMeta; chapter: number }[] = []
-    for (const ref of autoLoadedRefs) {
-      const parts = ref.trim().split(/\s+/)
-      const bookName = parts[0]
-      const chapter = parseInt((parts[1] || '1').replace(/:\d+$/, ''), 10) || 1
-      const book = books.find((b) => b.name === bookName)
-      if (!book) {
-        console.warn('[read] book not found', bookName)
-        continue
-      }
-      queue.push({ book, chapter })
-    }
+    // Expand refs into a per-chapter queue (one entry per ref, in URL
+    // order) — the shared parser in lib/readListMode.ts, unit-tested there.
+    const queue = parseRefQueue(autoLoadedRefs, books)
     if (queue.length === 0) return
 
     setStartBook(queue[0].book)
@@ -506,7 +548,10 @@ export default function ReadPage() {
 
     // A plan is a FIXED list of chapters — 「兩章新約、六章舊約」 spans a
     // book boundary and is generally non-contiguous. Nothing may be appended
-    // beyond it in either direction, so it must enter range mode.
+    // beyond it in either direction. The queue above already contains exactly
+    // the URL's chapters in the URL's order (list mode); rangeMode here only
+    // means 「bounded, no sentinel appends」 — see the hasPrev/hasNext guard
+    // and handleDisplay's list-mode branch.
     //
     // Without this, rangeMode stayed false and the sentinel guard added in
     // 41ec4ad never applied: scrolling past the NT block kept loading more
@@ -515,10 +560,10 @@ export default function ReadPage() {
     //
     // Setting it here (not only in the picker handler) because the plan
     // arrives as a URL param and must be bounded from the moment it loads.
-    setRangeMode(true)
+    setRangeMode(listMode)
 
     loadChapterQueue(queue)
-  }, [autoLoadedRefs, books])
+  }, [autoLoadedRefs, books, listMode])
 
   // Expand a multi-book chapter queue into ChapterData + audioQueue (parallel fill)
   const loadChapterQueue = useCallback(
@@ -707,6 +752,7 @@ export default function ReadPage() {
 
   // ─── Book/Chapter selection ───────────────────────────────────────────────
   const handleStartBookClick = (book: BookMeta) => {
+    setManualSelection(true)
     setStartBook(book)
     setStartChapter(null)
     setEndBook(null)
@@ -717,6 +763,7 @@ export default function ReadPage() {
   }
 
   const handleStartChapterClick = (ch: number) => {
+    setManualSelection(true)
     setStartChapter(ch)
     setShowStartChapterGrid(false)
     // In single-chapter mode there is no end selector, so do not force the
@@ -740,6 +787,7 @@ export default function ReadPage() {
   }
 
   const handleEndBookClick = (book: BookMeta) => {
+    setManualSelection(true)
     if (startBook) {
       const startIdx = books.findIndex((b) => b.abbr === startBook.abbr)
       const endIdx = books.findIndex((b) => b.abbr === book.abbr)
@@ -752,18 +800,63 @@ export default function ReadPage() {
   }
 
   const handleEndChapterClick = (ch: number) => {
+    setManualSelection(true)
     setEndChapter(ch)
     setSetShowEndChapterGrid(false)
   }
 
+  // ── Day grouping of a flat chapter list (shared banner wording) ──────────
+  // The dashboard card shows one line per owed day in the calendar's own day
+  // wording. The read page re-derives those lines from the SAME flat refs
+  // list the href carries, using the plan's ref→date map — so both surfaces
+  // describe the same set with the same helper (formatOwedDayLine /
+  // formatReadingPlanFull). A ref mapped to no plan day (a manual picker or a
+  // stale URL) groups under its own book label with no date prefix rather
+  // than vanishing.
+  const owedBannerLines = useMemo<string[]>(() => {
+    if (!refsListOrder || refsListOrder.length === 0) return []
+    const map = planRefDates(enrollment, books)
+    const groups: { key: string; refs: string[] }[] = []
+    for (const ref of refsListOrder) {
+      const date = map.get(ref) ?? null
+      const key = date ?? `__nodate__ ${ref.split(/\s+/)[0]}`
+      const g = groups.find((x) => x.key === key)
+      if (g) g.refs.push(ref)
+      else groups.push({ key, refs: [ref] })
+    }
+    return groups.map((g) =>
+      g.key.startsWith('__nodate__')
+        ? formatReadingPlanFull(g.refs)
+        : formatOwedDayLine(g.key, g.refs),
+    )
+  }, [refsListOrder, enrollment, books])
+
   const handleDisplay = async () => {
     if (!startBook || !startChapter) return
+
+    // ── Explicit chapter-list mode ───────────────────────────────────────
+    // The queue was built from the URL's refs and already holds exactly those
+    // chapters in exactly that order. Re-running the startIdx..endIdx walk
+    // below would expand first-ref → last-ref into a CONTINUOUS range across
+    // every book between them — on a parallel catch-up href (馬可 1 … 出埃及記
+    // 35) that silently loads hundreds of chapters the plan never scheduled.
+    // In list mode the chapter queue is left EXACTLY as loaded; only the
+    // selector UI closes. The banner above already shows the day-per-line
+    // wording (owedBannerLines), same helper as the dashboard card.
+    if (listActive) {
+      setShowStartBookGrid(false)
+      setShowStartChapterGrid(false)
+      setSetShowEndBookGrid(false)
+      setSetShowEndChapterGrid(false)
+      return
+    }
+
+    const effEndBook = rangeMode && endBook ? endBook : startBook
+    const effEndChapter = rangeMode && endChapter ? endChapter : startChapter
     // Single-chapter mode: synthesise end = start and fall through to the very
     // same loop below, so `chapters` / `audioQueue` are identical to a
     // start==end range (one target, one chapter) and audio, prefetch, the
     // 完成讀經 button and session tracking need no separate branch.
-    const effEndBook = rangeMode && endBook ? endBook : startBook
-    const effEndChapter = rangeMode && endChapter ? endChapter : startChapter
     setScriptureLoading(true)
 
     const startIdx = books.findIndex((b) => b.abbr === startBook.abbr)
@@ -1398,18 +1491,22 @@ export default function ReadPage() {
   }
 
   // In single-chapter mode the end half is not part of the selection at all.
-  const canDisplay = rangeMode
-    ? startBook && startChapter && endBook && endChapter
-    : startBook && startChapter
+  const canDisplay = listActive
+    ? chapters.length > 0
+    : rangeMode
+      ? startBook && startChapter && endBook && endChapter
+      : startBook && startChapter
   // Label: single mode reads 「顯示經文（詩篇53章）」; range mode keeps the
   // existing two-half label so nothing a user is used to reading changes.
-  const displayLabel = !rangeMode
-    ? startBook && startChapter
-      ? `（${startBook.name}${startChapter}章）`
-      : ''
-    : startBook && startChapter && endBook && endChapter
-      ? `（${startBook.name}${startChapter}章${startBook.abbr !== endBook.abbr ? ` - ${endBook.name}${endChapter}章` : ` - 第${endChapter}章`}）`
-      : ''
+  const displayLabel = listActive
+    ? `（${refsListOrder?.length ?? 0}章清單）`
+    : !rangeMode
+      ? startBook && startChapter
+        ? `（${startBook.name}${startChapter}章）`
+        : ''
+      : startBook && startChapter && endBook && endChapter
+        ? `（${startBook.name}${startChapter}章${startBook.abbr !== endBook.abbr ? ` - ${endBook.name}${endChapter}章` : ` - 第${endChapter}章`}）`
+        : ''
   const catOf = (abbr: string) => bookToCategory[abbr] ?? null
   const catData = (abbr: string) => BOOK_CATEGORIES[catOf(abbr) ?? 'gospels']
 
@@ -1852,13 +1949,25 @@ export default function ReadPage() {
                 {todayRequiredRefs.length > 0
                   ? `${todayRequiredRefs.length}章`
                   : `${todayBook?.name} ${todayChapter} 章`}
-                {/* Collapsed into consecutive runs — a 120-chapter catch-up
-                    listed every chapter by name was a wall of 「哥林多前書 7」
-                    that told the reader nothing they hadn't got from the count.
-                    The run form answers the actual question: where do I start,
-                    where do I stop. */}
-                {todayRequiredRefs.length > 0 &&
-                  ` · ${summariseRuns(todayRequiredRefs)}`}
+                {/* List mode (a catch-up href): one line per plan day in the
+                    SAME wording the dashboard card and the calendar's day
+                    detail use — the reader can verify this page loaded exactly
+                    the chapters the card promised, not a collapsed run. */}
+                {listActive && owedBannerLines.length > 1 ? (
+                  <ul style={{ listStyle: 'none', margin: '6px 0 0', padding: 0 }}>
+                    {owedBannerLines.map((line) => (
+                      <li key={line}>{line}</li>
+                    ))}
+                  </ul>
+                ) : (
+                  /* Collapsed into consecutive runs — a 120-chapter catch-up
+                     listed every chapter by name was a wall of 「哥林多前書 7」
+                     that told the reader nothing they hadn't got from the count.
+                     The run form answers the actual question: where do I start,
+                     where do I stop. */
+                  todayRequiredRefs.length > 0 &&
+                  ` · ${summariseRuns(todayRequiredRefs)}`
+                )}
               </div>
             )
           )}

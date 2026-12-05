@@ -2,6 +2,7 @@ import { addDays, daysBetween } from './readingDate'
 import { type EnrollmentLite } from './bible/planGenerator'
 import { planForReadingDay } from './bible/todayRefs'
 import type { BookMeta } from './bible/lookup'
+import { type PlanDayStatus } from './planDayStatus'
 
 /**
  * Put a multi-day reading queue into book-contiguous order.
@@ -293,6 +294,16 @@ export type CatchUpCase =
        * block, and this is how the card still shows it instead of orphaning it.
        */
       missedAllRefs?: string[]
+      /**
+       * EVERY still-owed elapsed plan day with that day's own plan refs, in
+       * ascending date order — the same per-day view lib/planDayStatus gives
+       * the Calendar and the read page, so the card can show one line per owed
+       * day (「12/1 馬太福音 25-26 / 出埃及記 11-15」) instead of only the
+       * earliest one. Derived from the SAME walk this analysis already did:
+       * chapter granularity under a completedRefs ledger, date granularity
+       * without one — full backwards compatibility with every existing field.
+       */
+      owedDays: PlanDayStatus[]
     }
   /** Behind, but small enough to read in one sitting. */
   | {
@@ -300,6 +311,9 @@ export type CatchUpCase =
       behindDays: number
       missedRefs: string[]
       firstGap: GapBlock
+      /** Every still-owed elapsed plan day with its own plan refs — see the
+       *  catch_up variant for why this exists; same field, same derivation. */
+      owedDays: PlanDayStatus[]
     }
   /**
    * Behind by more than a week. One gap block, or several:
@@ -452,9 +466,13 @@ export function analyseCatchUp(
   // would double the queue and inflate behindDays, so a chapter can only be
   // owed once. The subtraction is still exactly plan − ledger.
   const claimed = new Set<string>()
+  // Every elapsed day the walk saw, with its full planned refs — the raw
+  // material for the per-day owed view below (before claimed-subtraction).
+  const allElapsed: { date: string; planned: string[] }[] = []
   for (let d = startDate; daysBetween(d, lastElapsed) >= 0; d = addDays(d, 1)) {
     const plannedRefs = planForDate(d)
     if (plannedRefs.length === 0) continue // plan had ended, or no data
+    allElapsed.push({ date: d, planned: plannedRefs })
     // Date ledger: a day with any session is closed. Chapter ledger: only when
     // every chapter that day scheduled is actually in the ledger.
     const owed = refsOwedOnDay(plannedRefs, ledger).filter(
@@ -503,6 +521,32 @@ export function analyseCatchUp(
 
   const firstGap = blocks[0]
   const lastGap = blocks[blocks.length - 1]
+
+  // ── Per-day owed view for display surfaces (the catch-up card's lines) ───
+  // Every elapsed day from the SAME walk above, each carrying that day's own
+  // plan refs and whether the ledger closed it — exactly the shape
+  // lib/planDayStatus produces for the Calendar and the read page. Built here
+  // rather than by calling planDayStatuses so it inherits this function's two
+  // deliberate quirks and cannot drift from them:
+  //   • the `claimed` subtraction (a parallel plan re-schedules e.g. 出埃及記
+  //     31-35 on two days; a chapter owed once is owed once);
+  //   • today stays OUT of the day walk — an unread today is the normal state
+  //     of every day, not a gap (see the doc note above).
+  // Under a chapter ledger a day counts complete only when its own chapters
+  // are ALL in it; under a date ledger (no completedRefs) a day with any
+  // session counts complete — the same rule each branch below already applies.
+  const owedDays: PlanDayStatus[] = allElapsed.map((e) => {
+    const completed =
+      e.planned.length > 0 &&
+      e.planned.every(
+        (r) =>
+          ledger !== null
+            ? ledger.has(r)
+            : // date ledger: closed only if this day's own date has a session
+              done.has(e.date) && !staleClosedDays.has(e.date),
+      )
+    return { date: e.date, refs: [...e.planned], completed }
+  })
 
   // ── Priority: the most recent gap, if it is still catch-up-able ──────────
   // Checked BEFORE the >7-day branches, and deliberately keyed on the last
@@ -571,6 +615,7 @@ export function analyseCatchUp(
         missedAllRefs: [...owedRefs],
         today: planForDate(today),
         todayCompleted: done.has(today),
+        owedDays,
       }
     }
   }
@@ -598,11 +643,12 @@ export function analyseCatchUp(
       totalBehindDays: behindDays,
       today: planForDate(today),
       todayCompleted: done.has(today),
+      owedDays,
     }
   }
 
   if (behindDays <= CATCHUP_MAX_DAYS) {
-    return { kind: 'small', behindDays, missedRefs, firstGap }
+    return { kind: 'small', behindDays, missedRefs, firstGap, owedDays }
   }
 
   return {

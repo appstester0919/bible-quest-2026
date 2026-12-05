@@ -1,6 +1,6 @@
 'use client'
 
-import { summariseRuns } from '@/lib/refRange'
+import { formatOwedDayLines } from '@/lib/planDayStatus'
 import { useMemo, useState } from 'react'
 import { reanchorPlan } from '@/lib/catchupActions'
 import { readingDate, addDays, daysBetween } from '@/lib/readingDate'
@@ -318,22 +318,37 @@ export function CatchUpCard({
   // that one keeps its confirmation dialog.
   if (analysis.kind === 'catch_up') {
     const gap = analysis.firstGap
-    // Today's own chapters, so the queue is "missed days + today" rather than
-    // "missed days only" — catching up should land you on today, not beside it.
-    // Only queue today when it is still unread. After finishing today's
-    // lesson the button must cover the backlog alone — appending a day the
-    // reader already completed is precisely what the card promises not to do,
-    // and it silently doubles the reading.
-    // Grouped AFTER appending today: missedRefs is already book-grouped, but
-    // today's own NT-then-OT run appended behind it would put 馬太 2 after
-    // 創世 4-6 and split 馬太's two chapters around an OT block again.
-    const allRefs = groupRefsByBook(
-      analysis.todayCompleted
-        ? [...analysis.missedRefs]
-        : [...analysis.missedRefs, ...analysis.today],
+    // ── ONE SET, THREE SURFACES ────────────────────────────────────────────
+    // The card used to describe only the EARLIEST owed day (missedRefs) while
+    // its href carried a book-collapsed mishmash and everything else hid
+    // behind a 「另有 N 章」 count — so the card, the calendar's day detail and
+    // the read page each showed a different chapter set for the same reader.
+    // The per-day owed view (analysis.owedDays, built by the same walk as
+    // lib/planDayStatus) is now the single source: every still-owed elapsed
+    // day gets its own line in the calendar's exact day wording, the headline
+    // counts exactly those chapters plus today, and the href carries exactly
+    // the displayed set. Nothing hides behind a count any more.
+    const owed = analysis.owedDays.filter((d) => !d.completed)
+    // Today's own chapters ride along only while today is still unread —
+    // appending a day the reader already completed is precisely what the card
+    // promises not to do, and it silently doubles the reading.
+    const includeToday =
+      !analysis.todayCompleted && analysis.today.length > 0
+    // Display order: day order, then today — the same order the lines show.
+    // (groupRefsByBook stays for the small/reanchor branches' reading queue;
+    // a catch-up href in day order loads chapters chronologically, which is
+    // what 「補讀」 actually reads like.)
+    const allRefs = [
+      ...owed.flatMap((d) => d.refs),
+      ...(includeToday ? analysis.today : []),
+    ]
+    if (allRefs.length === 0) return null
+    const displayLines = formatOwedDayLines(
+      owed,
+      includeToday ? '今日' : undefined,
+      includeToday ? analysis.today : undefined,
     )
     const href = buildCatchUpHref(allRefs)
-    const old = analysis.totalBehindDays - analysis.behindDays
 
     return (
       // Same design language as the Today's Lesson card above it: a card that
@@ -355,12 +370,18 @@ export function CatchUpCard({
             </p>
             <p className="text-xl font-extrabold mt-1">
               {analysis.todayCompleted
-                ? `追趕呢 ${analysis.behindDays} 日`
-                : `一齊追趕呢 ${analysis.behindDays} 日 + 今日`}
+                ? `追趕呢 ${owed.length} 日`
+                : `一齊追趕呢 ${owed.length} 日 + 今日`}
             </p>
-            <p className="text-xs opacity-90 mt-1">
-              {allRefs.length}章 · {summariseRuns(allRefs)}
-            </p>
+            <p className="text-xs opacity-90 mt-1">{allRefs.length}章</p>
+            {/* One line per owed day, in the calendar's own day wording — the
+                reader sees WHICH chapters each day owes, not a run summary
+                plus a count for chapters they cannot reach. */}
+            <ul className="text-xs opacity-90 mt-2 space-y-1">
+              {displayLines.map((line) => (
+                <li key={line}>{line}</li>
+              ))}
+            </ul>
             <p className="text-xs opacity-80 mt-1">
               {/* 「29/9 至今」 was literally wrong: the gap ends at the last
                   UNREAD day, not today. With 10/2 and 10/3 already read, that
