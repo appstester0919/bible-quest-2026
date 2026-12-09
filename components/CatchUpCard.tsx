@@ -1,5 +1,6 @@
 'use client'
 
+import { catchupCardView } from '@/lib/catchupCardView'
 import { formatOwedDayLines } from '@/lib/planDayStatus'
 import { useMemo, useState } from 'react'
 import { reanchorPlan } from '@/lib/catchupActions'
@@ -194,6 +195,31 @@ export function CatchUpCard({ enrollment, books, completedDates }: Props) {
   )
   const planFor = (d: string): string[] => plan.get(d) ?? []
 
+  // ── THE SHARED PER-DAY VIEW ──────────────────────────────────────────────
+  // What the card owes, derived by ONE production helper from the SAME shared
+  // resolver the Calendar uses (lib/planDayStatus) — so the card's day lines
+  // can never drift from the Calendar's tiles. See lib/catchupCardView.ts: the
+  // branches differ in what they OFFER (「補讀」 reads, 「調整進度」 rewrites
+  // the plan) but never in what they OWE.
+  const view = useMemo(
+    () =>
+      catchupCardView(
+        plan,
+        (enrollment.started_at ?? '').split('T')[0],
+        today,
+        completedDates,
+      ),
+    [plan, enrollment, today, completedDates],
+  )
+  /** Elapsed plan days that are still owed — day ascending. */
+  const owedElapsed = view.owedElapsed
+  /** Today's own plan day, if it is still unread. */
+  const todayOwed = view.todayOwed
+  const todayRefs = todayOwed ? (view.todayDay?.refs ?? []) : []
+  /** Every owed chapter, in day order — what the display shows and the href
+   *  carries, so the two can never disagree. */
+  const owedRefs = view.refs
+
   // DATE-ledger analysis only. The chapter ledger must never decide day
   // completion: on the real account every session from 11/30 carried the NEXT
   // plan day's chapters (ahead-of-plan write), and the old chapter-ledger rule
@@ -305,19 +331,16 @@ export function CatchUpCard({ enrollment, books, completedDates }: Props) {
     // day gets its own line in the calendar's exact day wording, the headline
     // counts exactly those chapters plus today, and the href carries exactly
     // the displayed set. Nothing hides behind a count any more.
-    const owed = analysis.owedDays.filter((d) => !d.completed)
+    const owed = owedElapsed
     // Today's own chapters ride along only while today is still unread —
     // appending a day the reader already completed is precisely what the card
     // promises not to do, and it silently doubles the reading.
-    const includeToday = !analysis.todayCompleted && analysis.today.length > 0
+    const includeToday = todayOwed
     // Display order: day order, then today — the same order the lines show.
     // (groupRefsByBook stays for the small/reanchor branches' reading queue;
     // a catch-up href in day order loads chapters chronologically, which is
     // what 「補讀」 actually reads like.)
-    const allRefs = [
-      ...owed.flatMap((d) => d.refs),
-      ...(includeToday ? analysis.today : []),
-    ]
+    const allRefs = owedRefs
     if (allRefs.length === 0) return null
     const displayLines = formatOwedDayLines(
       owed,
@@ -345,9 +368,9 @@ export function CatchUpCard({ enrollment, books, completedDates }: Props) {
               追趕進度
             </p>
             <p className="text-xl font-extrabold mt-1">
-              {analysis.todayCompleted
-                ? `追趕呢 ${owed.length} 日`
-                : `一齊追趕呢 ${owed.length} 日 + 今日`}
+              {todayOwed
+                ? `一齊追趕呢 ${owed.length} 日 + 今日`
+                : `追趕呢 ${owed.length} 日`}
             </p>
             <p className="text-xs opacity-90 mt-1">{allRefs.length}章</p>
             {/* One line per owed day, in the calendar's own day wording — the
@@ -374,24 +397,40 @@ export function CatchUpCard({ enrollment, books, completedDates }: Props) {
 
   // ── Case 1: ≤ 7 days behind — read them, don't rewrite the plan ───────────
   if (analysis.kind === 'small') {
-    const href = buildCatchUpHref(analysis.missedRefs)
+    // Same shared per-day view as the Calendar: every still-owed day gets its
+    // own line, and the href carries exactly the chapters those lines name —
+    // displayed set and href set can never disagree.
+    const href = buildCatchUpHref(owedRefs)
+    const displayLines = formatOwedDayLines(
+      owedElapsed,
+      todayOwed ? '今日' : undefined,
+      todayOwed ? todayRefs : undefined,
+    )
     return (
       <div className="card" style={{ borderColor: 'var(--color-success)' }}>
         <p className="h-eyebrow">📖 補讀進度</p>
         <p className="font-extrabold text-lg mt-1">
-          有 {analysis.behindDays} 日嘅功課未讀，共 {analysis.missedRefs.length}{' '}
-          章
+          有 {owedElapsed.length} 日嘅功課未讀，共 {owedRefs.length} 章
         </p>
         <p className="text-sm mt-1" style={{ color: 'var(--color-ink-soft)' }}>
           {D(analysis.firstGap.firstDate)} – {D(analysis.firstGap.lastDate)} ·{' '}
-          {describeRefSpan(analysis.missedRefs)}
+          {describeRefSpan(owedRefs)}
         </p>
+        {/* One line per owed day, in the calendar's own day wording. */}
+        <ul
+          className="text-xs mt-2 space-y-1"
+          style={{ color: 'var(--color-ink-soft)' }}
+        >
+          {displayLines.map((line) => (
+            <li key={line}>{line}</li>
+          ))}
+        </ul>
         <a
           href={href}
           className="btn btn-primary w-full mt-3"
           style={{ minHeight: 48, width: '100%' }}
         >
-          補讀晒 {analysis.missedRefs.length} 章 →
+          補讀晒 {owedRefs.length} 章 →
         </a>
         <p className="text-xs mt-2" style={{ color: 'var(--color-ink-soft)' }}>
           補讀之後，今日功課會自動接返原定進度，計劃唔會改動。
@@ -477,6 +516,26 @@ export function CatchUpCard({ enrollment, books, completedDates }: Props) {
           揀一個斷位重新開始，今日就會讀嗰個位置嘅章，往後照原本每日章數繼續。
           {!analysis.multipleGaps && ' 呢個計劃只有一個斷位。'}
         </p>
+        {/* Every still-owed plan day, one line each, in the calendar's own day
+            wording. The re-anchor buttons below REWRITE the plan; this list is
+            what the reader actually owes and it must match the Calendar's
+            tiles exactly — the card used to describe only the earliest gap
+            block, so the Dashboard and the Calendar disagreed about the same
+            reader. */}
+        {owedElapsed.length > 0 && (
+          <ul
+            className="text-xs mt-2 space-y-1"
+            style={{ color: 'var(--color-ink-soft)' }}
+          >
+            {formatOwedDayLines(
+              owedElapsed,
+              todayOwed ? '今日' : undefined,
+              todayOwed ? todayRefs : undefined,
+            ).map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+        )}
 
         <div className="flex flex-col gap-2 mt-3">
           {analysis.multipleGaps
