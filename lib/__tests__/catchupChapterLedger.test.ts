@@ -8,7 +8,7 @@ import bibleData from '../../public/bible-data.json'
 const books = getBooksMeta(bibleData as never)
 
 // ============================================================================
-// The chapter ledger vs the date ledger.
+// The date ledger decides completion — the chapter ledger does not.
 //
 // Real production case (家豪, enrollment 4b34f268-0bee-491e-8bd2-62e4d3734b63).
 // A parallel '2-5' plan started 2026-11-19. At some point the reader ran a day
@@ -16,21 +16,22 @@ const books = getBooksMeta(bibleData as never)
 // 2026-12-02 chapters) against date_local 2026-12-01, and 馬可 1,2 + 出埃及
 // 21-25 (plan 2026-12-03) against 2026-12-02.
 //
-// Consequence under a pure DATE ledger: any day with a session on its date is
-// closed — even when the sessions carry the WRONG chapters. The plan day whose
-// own chapters were never written (here 2026-12-01: 馬太 25,26 + 出埃及記 11-15)
-// disappears from the gap walk entirely and is orphaned permanently: no surface
-// ever offers it again, so it stays unread forever even though the reader read
-// every chapter once. markDayCompleteBatch's `own || dateLocal` fallback was
-// the write that caused it; fixing the mapping stops new occurrences but
-// cannot recover chapters already orphaned.
+// THE BUG (live-verified, 2026-12-10): under the old CHAPTER-ledger rule the
+// chapters of 12-02 and 12-03 sitting in the ledger closed those two plan
+// days — two owed days vanished, and analyseCatchUp() answered 'on_track' for
+// a reader who was 7 days behind. The user's Calendar (the reference they
+// trust) disagreed with the Dashboard card for exactly this reason.
 //
-// Fix: analyseCatchUp takes an optional completedRefs ledger and compares at
-// chapter granularity — queue = every plan chapter from started_at to today
-// MINUS every chapter_ref present in any session. A day whose scheduled
-// chapters are all in the ledger closes exactly as a date_local closed it, so
-// kind / behindDays / block semantics only change where the two ledgers
-// genuinely disagree.
+// THE RULE NOW: a plan day D is COMPLETED iff a reading_sessions row carries
+// D's date_local. The chapter ledger NEVER closes a day, and an unpaid day
+// owes its FULL planned refs — nothing is subtracted because a chapter was
+// read early on another date.
+//
+// Consequence worth stating plainly (it is the accepted behaviour): the
+// chapters of a day whose chapters were read EARLY but which has no session of
+// its own are still owed. So 12-03's 馬可 1,2 + 出埃及 21-25 are re-offered
+// even though they were read on 12-02. Conversely a day that HAS a session is
+// closed even when that session carried the next day's chapters.
 // ============================================================================
 
 /** The real enrollment, verified against the database. */
@@ -57,7 +58,7 @@ const TODAY = '2026-12-05'
 const plan = planForReadingDay(REAL, books, TODAY)
 const at = (d: string) => plan.get(d) ?? []
 
-/** The real ledger's date_local values. */
+/** The real ledger's date_local values: every day 11-19 … 12-02 was logged. */
 const completedDates = [
   '2026-11-19',
   '2026-11-20',
@@ -75,7 +76,7 @@ const completedDates = [
   '2026-12-02',
 ]
 
-/** The orphaned chapters: plan 2026-12-01, in no session at all. */
+/** Plan day 2026-12-01's chapters — never written to any session. */
 const ORPHANS = [
   '馬太福音 25',
   '馬太福音 26',
@@ -86,9 +87,10 @@ const ORPHANS = [
   '出埃及記 15',
 ]
 
-/** The ledger as the DB actually holds it: every plan day up to 2026-12-02's
- *  chapters, MINUS the orphans (never written), PLUS the ahead-of-plan write —
- *  plan 2026-12-03's chapters booked against 2026-12-02. */
+/** The chapter ledger as the DB actually holds it (kept to prove it is NOT
+ * consulted any more): every plan day up to 2026-12-02's chapters, MINUS the
+ * orphans (never written), PLUS the ahead-of-plan write — plan 2026-12-03's
+ * chapters booked against 2026-12-02. */
 const completedRefs = new Set<string>([
   ...[
     '2026-11-19',
@@ -108,118 +110,106 @@ const completedRefs = new Set<string>([
   ...(at('2026-12-03') ?? []), // 馬可 1,2 + 出埃及 21-25 read early
 ])
 
-/** Narrow to a case that carries gap fields; throw if the analysis is clean. */
-function expectGap(a: CatchUpCase): Exclude<CatchUpCase, { kind: 'on_track' }> {
-  if (a.kind === 'on_track') throw new Error('expected a gap, got on_track')
+/** Narrow to the catch-up case; throw if the analysis says otherwise. Every
+ *  scenario in this file IS a catch-up, and the whole point of the regression
+ *  is that the old rule answered 'on_track' here. */
+function expectGap(a: CatchUpCase): Extract<CatchUpCase, { kind: 'catch_up' }> {
+  if (a.kind !== 'catch_up') throw new Error(`expected catch_up, got ${a.kind}`)
   return a
 }
 
-describe('regression: the date ledger closed a day whose own chapters were never read', () => {
+describe('the ahead-of-plan reader: the date ledger decides', () => {
   it('the orphaned chapters are exactly plan day 2026-12-01', () => {
     // Guards the fixture itself: if the enrollment shape drifted, the scenario
     // below would no longer be the real bug.
     expect(at('2026-12-01')).toEqual(ORPHANS)
   })
 
-  it('the date-only call closes 12-01 because a session sits on its date', () => {
-    // The mechanism, asserted directly: 12-01 has a date_local but holds the
-    // WRONG chapters, and the date ledger treats that as 「日讀咗」 — so 12-01
-    // never enters the gap walk and its seven chapters are orphaned.
-    const legacy = expectGap(
+  it('a day with a session on its date is closed, whatever chapters it carries', () => {
+    // 12-01 and 12-02 both have a session (dated 12-01 and 12-02) even though
+    // those sessions carried the NEXT day's chapters. The date ledger closes
+    // them — it never asks which chapters were read.
+    const a = expectGap(
       analyseCatchUp(REAL.started_at, TODAY, completedDates, at),
     )
-    expect(legacy.missedRefs.join()).not.toContain('馬太福音 25')
-    expect(legacy.missedRefs.join()).not.toContain('出埃及記 11')
-    // The gap the card offers is a LATER day — 12-01 is invisible to it.
-    expect(legacy.firstGap.firstDate).toBe('2026-12-03')
+    const closed = a.owedDays.filter((d) => d.completed).map((d) => d.date)
+    expect(closed).toContain('2026-12-01')
+    expect(closed).toContain('2026-12-02')
+    // 12-03 and 12-04 have NO session of their own → still owed.
+    expect(closed).not.toContain('2026-12-03')
+    expect(closed).not.toContain('2026-12-04')
   })
 
-  it('the chapter ledger finds the orphaned chapters instead', () => {
+  it('the owed elapsed days are exactly 12-03 and 12-04', () => {
     const a = expectGap(
-      analyseCatchUp(REAL.started_at, TODAY, completedDates, at, completedRefs),
+      analyseCatchUp(REAL.started_at, TODAY, completedDates, at),
     )
-    // The orphaned day is now inside the gap walk: behindDays counts it, and
-    // its seven never-written chapters sit in the OFFERED queue — the ledger
-    // offers the most recent owed CHAPTER (馬太 25 on 12-01), not a later
-    // calendar day with no hole in it.
+    const owed = a.owedDays.filter((d) => !d.completed)
+    expect(owed.map((d) => d.date)).toEqual(['2026-12-03', '2026-12-04'])
     expect(a.kind).toBe('catch_up')
     if (a.kind !== 'catch_up') return
-    expect(a.behindDays).toBe(1)
-    expect(a.totalBehindDays).toBe(2) // 12-01 + 12-04 both owed
-    for (const ref of ORPHANS) expect(a.missedRefs).toContain(ref)
-    expect(a.firstGap.firstDate).toBe('2026-12-01')
-    expect(a.firstGap.lastDate).toBe('2026-12-01')
+    expect(a.behindDays).toBe(2)
+    expect(a.totalBehindDays).toBe(2)
+    expect(a.firstGap.firstDate).toBe('2026-12-03')
+    expect(a.firstGap.lastDate).toBe('2026-12-04')
   })
 
-  it('the queue is a pure subtraction: plan chapters − read chapters', () => {
+  it('an unpaid day owes its FULL planned refs — nothing is subtracted', () => {
     const a = expectGap(
-      analyseCatchUp(REAL.started_at, TODAY, completedDates, at, completedRefs),
+      analyseCatchUp(REAL.started_at, TODAY, completedDates, at),
+    )
+    const owed = a.owedDays.filter((d) => !d.completed)
+    // 12-03's chapters were read early (booked on 12-02) yet the whole day is
+    // still owed, in full — the plan scheduled them for THIS day.
+    expect(owed[0].refs).toEqual(at('2026-12-03'))
+    expect(owed[0].refs).toContain('馬可福音 1')
+    expect(owed[0].refs).toContain('出埃及記 21')
+    expect(owed[1].refs).toEqual(at('2026-12-04'))
+  })
+
+  it('the queue holds every owed chapter, with no duplicates', () => {
+    const a = expectGap(
+      analyseCatchUp(REAL.started_at, TODAY, completedDates, at),
     )
     const queue = [...a.missedRefs, ...(a.kind === 'catch_up' ? a.today : [])]
-    // Every queued chapter was scheduled by the plan at some point…
+    // Every queued chapter was scheduled by the plan…
     const scheduled = new Set([...plan.values()].flat())
     expect(queue.filter((r) => !scheduled.has(r))).toEqual([])
-    // …and none of them is already in the ledger.
-    expect(queue.filter((r) => completedRefs.has(r))).toEqual([])
-    // No duplicates — a chapter read early AND scheduled later must not be
+    // …no duplicates — a chapter read early AND scheduled later must not be
     // offered twice.
     expect(new Set(queue).size).toBe(queue.length)
-  })
-
-  it('已讀嘅馬可 1,2 唔會再被 queue（佢哋喺 completedRefs 內）', () => {
-    const a = expectGap(
-      analyseCatchUp(REAL.started_at, TODAY, completedDates, at, completedRefs),
-    )
-    // The date ledger offered them (they sit on the 12-03/12-04 block days);
-    // the ledger says they were read and drops them from every block.
-    expect(a.missedRefs).not.toContain('馬可福音 1')
-    expect(a.missedRefs).not.toContain('馬可福音 2')
-    if (a.kind === 'catch_up') {
-      // today = 2026-12-05 is genuinely unread in the ledger, so its own
-      // chapters stay queued — 「missed days + today」 semantics unchanged.
-      expect(a.todayCompleted).toBe(false)
-      expect(a.today).toEqual(at(TODAY))
+    // The two owed days' full runs are all present.
+    for (const ref of [...at('2026-12-03'), ...at('2026-12-04')]) {
+      expect(a.missedRefs).toContain(ref)
     }
   })
 
-  it('the gap blocks name the days that actually went unread', () => {
+  it('a closed day is NOT re-offered even if its chapters were never written', () => {
+    // 12-01 has a session, so the date ledger closes it and its orphaned
+    // chapters are not re-offered. This is the accepted trade-off: the
+    // Calendar the user trusts shows exactly the same day set.
     const a = expectGap(
-      analyseCatchUp(REAL.started_at, TODAY, completedDates, at, completedRefs),
+      analyseCatchUp(REAL.started_at, TODAY, completedDates, at),
     )
-    // Only two elapsed days owe chapters: 2026-12-01 (its seven, never
-    // written) and 2026-12-04 (all of its own — the reader ran ahead past it).
-    // 2026-12-02/03 owe nothing: their chapters WERE read, just booked onto
-    // earlier dates, so the ledger closes them exactly as a date_local used to.
-    expect(a.kind).toBe('catch_up')
-    if (a.kind !== 'catch_up') return
-    expect(a.behindDays).toBe(1)
-    expect(a.totalBehindDays).toBe(2)
-    // The offer is the most recent owed chapter: 12-01's run, plus today.
-    expect(a.firstGap.firstDate).toBe('2026-12-01')
-    expect(a.firstGap.lastDate).toBe('2026-12-01')
-    expect([...a.missedRefs].sort()).toEqual([...ORPHANS].sort())
+    for (const ref of ORPHANS) {
+      expect(a.missedRefs).not.toContain(ref)
+    }
   })
 
   it('an orphaned day alone becomes the offered queue, in book-contiguous order', () => {
     // Same reader one day earlier (today = 2026-12-04): 12-04 is not yet
-    // elapsed, so 12-01 is the only owed block and the card offers exactly its
+    // elapsed, so 12-03 is the only owed block and the card offers exactly its
     // seven chapters. This is what the catch-up button actually clicks through.
     const a = expectGap(
-      analyseCatchUp(
-        '2026-11-19',
-        '2026-12-04',
-        completedDates,
-        at,
-        completedRefs,
-      ),
+      analyseCatchUp('2026-11-19', '2026-12-04', completedDates, at),
     )
     expect(a.kind).toBe('catch_up')
-    expect(a.firstGap.firstDate).toBe('2026-12-01')
-    expect(a.firstGap.lastDate).toBe('2026-12-01')
-    expect([...a.missedRefs].sort()).toEqual([...ORPHANS].sort())
+    expect(a.firstGap.firstDate).toBe('2026-12-03')
+    expect(a.firstGap.lastDate).toBe('2026-12-03')
+    expect([...a.missedRefs].sort()).toEqual([...at('2026-12-03')].sort())
     // groupRefsByBook keeps each book contiguous: no book split by another.
     const seq = a.missedRefs.map((r) => r.split(' ')[0])
-    expect(new Set(seq)).toEqual(new Set(['出埃及記', '馬太福音']))
+    expect(new Set(seq)).toEqual(new Set(['出埃及記', '馬可福音']))
     for (const b of new Set(seq)) {
       const idx = seq.map((x, i) => (x === b ? i : -1)).filter((i) => i >= 0)
       expect(idx[idx.length - 1] - idx[0] + 1).toBe(idx.length)
@@ -230,8 +220,27 @@ describe('regression: the date ledger closed a day whose own chapters were never
   })
 })
 
-describe('backwards compatibility: omitting the ledger keeps the date-based behaviour', () => {
-  it('an empty ledger object behaves exactly like the old call', () => {
+describe('the chapter ledger is deprecated: it can no longer change anything', () => {
+  it('omitting the ledger and passing it give the SAME analysis', () => {
+    // The parameter is kept only so existing call sites keep compiling; it is
+    // not consulted. A caller still passing a chapter set must not change a
+    // single number.
+    const legacy = expectGap(
+      analyseCatchUp(REAL.started_at, TODAY, completedDates, at),
+    )
+    const withLedger = expectGap(
+      analyseCatchUp(REAL.started_at, TODAY, completedDates, at, completedRefs),
+    )
+    expect(withLedger.kind).toBe(legacy.kind)
+    expect(withLedger.missedRefs).toEqual(legacy.missedRefs)
+    expect(withLedger.behindDays).toBe(legacy.behindDays)
+    expect(withLedger.totalBehindDays).toBe(legacy.totalBehindDays)
+    expect(withLedger.firstGap.firstDate).toBe(legacy.firstGap.firstDate)
+    expect(withLedger.firstGap.lastDate).toBe(legacy.firstGap.lastDate)
+    expect(withLedger.owedDays).toEqual(legacy.owedDays)
+  })
+
+  it('an empty chapter ledger behaves exactly like the omitted one', () => {
     const legacy = analyseCatchUp(REAL.started_at, TODAY, completedDates, at)
     const withEmpty = analyseCatchUp(
       REAL.started_at,
@@ -242,31 +251,25 @@ describe('backwards compatibility: omitting the ledger keeps the date-based beha
     )
     expect(withEmpty.kind).toBe(legacy.kind)
     if (legacy.kind === 'on_track' || withEmpty.kind === 'on_track') return
-    if (legacy.kind === 'small' || withEmpty.kind === 'small') {
-      expect(withEmpty.kind).toBe('small')
-      return
-    }
     expect(withEmpty.missedRefs).toEqual(legacy.missedRefs)
     expect(withEmpty.behindDays).toBe(legacy.behindDays)
   })
 
-  it('a fully-read ledger closes every day and returns on_track', () => {
-    // Ledger = every chapter the plan schedules from started_at through today.
+  it('a FULLY-read chapter ledger can no longer hide an unpaid day', () => {
+    // Every chapter the plan schedules is in the ledger — under the old rule
+    // that closed EVERY day and answered 'on_track'. Under the date ledger the
+    // days without a session are still owed.
     const allRead = new Set<string>([...plan.values()].flat())
-    const a = analyseCatchUp(
-      REAL.started_at,
-      TODAY,
-      completedDates,
-      at,
-      allRead,
+    const a = expectGap(
+      analyseCatchUp(REAL.started_at, TODAY, completedDates, at, allRead),
     )
-    expect(a.kind).toBe('on_track')
+    expect(a.kind).toBe('catch_up')
+    const owed = a.owedDays.filter((d) => !d.completed)
+    expect(owed.map((d) => d.date)).toEqual(['2026-12-03', '2026-12-04'])
   })
 
-  it('a fully-clean date ledger and a fully-clean chapter ledger agree', () => {
-    // Two ledgers holding the SAME facts — every elapsed day read its own
-    // chapters on its own date — must produce the same analysis. Isolates the
-    // "no disagreement" case from the real, dirty DB state above.
+  it('a clean date ledger closes every day and returns on_track', () => {
+    // Every elapsed day has a session of its own — nothing is owed.
     const dates = [
       '2026-11-19',
       '2026-11-20',
@@ -285,52 +288,26 @@ describe('backwards compatibility: omitting the ledger keeps the date-based beha
       '2026-12-03',
       '2026-12-04',
     ]
-    const clean = new Set<string>(dates.flatMap(at))
-    const byDate = analyseCatchUp(REAL.started_at, TODAY, dates, at)
-    const byChapter = analyseCatchUp(REAL.started_at, TODAY, dates, at, clean)
-    expect(byDate.kind).toBe('on_track')
-    expect(byChapter.kind).toBe('on_track')
+    const a = analyseCatchUp(REAL.started_at, TODAY, dates, at)
+    expect(a.kind).toBe('on_track')
   })
 
-  it('a partially-read day contributes only its unread remainder', () => {
-    // Same scenario plus one orphan marked as read. The subtraction is asserted
-    // on every gap block's refs: a marked-read chapter never appears anywhere,
-    // and the orphaned day still owes its remaining six chapters (it remains a
-    // counted gap day).
-    const partial = new Set(completedRefs)
-    partial.add('出埃及記 11')
-    const a = expectGap(
-      analyseCatchUp(REAL.started_at, TODAY, completedDates, at, partial),
-    )
-    expect(a.missedRefs).not.toContain('出埃及記 11')
-    const blocks =
-      a.kind === 'reanchor' ? [a.firstGap, a.lastGap] : [a.firstGap]
-    expect(blocks.flatMap((b) => b.refs)).not.toContain('出埃及記 11')
-    if (a.kind === 'catch_up') {
-      expect(a.behindDays).toBe(1) // the offered window is one day
-      expect(a.totalBehindDays).toBe(2) // 12-01 still owes six chapters
-      expect(a.missedRefs).toContain('出埃及記 12')
-      expect(a.missedRefs).toContain('馬太福音 25')
-    }
-  })
-
-  it('a day fully covered by the ledger closes even with no session on its own date', () => {
+  it('a day whose chapters were all read early is STILL owed (no session of its own)', () => {
     // The ahead-of-plan reader's normal state: plan day 2026-12-03 has no
-    // session dated 12-03, but every one of its chapters is in the ledger
-    // (booked against 12-02). It must NOT be offered again.
+    // session dated 12-03, but every one of its chapters was read early
+    // (booked against 12-02). Under the OLD chapter-ledger rule it was
+    // silently dropped; under the date ledger it is offered in full — which
+    // is exactly what the user asked for.
     const a = expectGap(
       analyseCatchUp(REAL.started_at, TODAY, completedDates, at, completedRefs),
     )
-    const blocks =
-      a.kind === 'reanchor' ? [a.firstGap, a.lastGap] : [a.firstGap]
-    const allBlockRefs = blocks.flatMap((b) => b.refs)
-    expect(allBlockRefs).not.toContain('馬太福音 27') // plan 12-02, read early
-    expect(allBlockRefs).not.toContain('出埃及記 16')
-    expect(allBlockRefs).not.toContain('出埃及記 21') // plan 12-03…
-    expect(allBlockRefs).not.toContain('出埃及記 25') // …read early
+    const owed = a.owedDays.filter((d) => !d.completed)
+    expect(owed.map((d) => d.date)).toContain('2026-12-03')
+    expect(owed[0].refs).toContain('馬可福音 1')
+    expect(owed[0].refs).toContain('出埃及記 25')
   })
 
-  it('kind selection is unchanged when the ledgers agree about WHICH days are gaps', () => {
+  it('kind selection follows the date ledger alone', () => {
     // A clean two-day miss: both ledgers see the same gap block, so behindDays
     // / firstGap / catch_up priority must come out identical.
     const dates = [

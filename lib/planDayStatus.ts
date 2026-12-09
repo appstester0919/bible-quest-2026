@@ -18,18 +18,18 @@
 // the class of bug todayRefs.ts was carved out to stop. This module is that
 // one answer for 「which days are done and which chapters do they owe」.
 //
-// THE RULE IT ENCODES
+// THE RULE IT ENCODES (2026-12-10, live-verified)
 //
-//   A plan day is complete when EVERY ref it scheduled appears in
-//   completedRefs (chapter granularity, not date granularity). A day the
-//   reader marked complete via the calendar button still counts:
-//   markDayCompleteBatch writes that day's own chapters into reading_sessions
-//   with its date_local, so the chapter ledger sees them.
+//   A plan day D is COMPLETED iff the reader has a reading_sessions row with
+//   date_local == D — the DATE ledger decides completion. The chapter_ref set
+//   must NEVER decide it: from 2026-11-30 on, every session of the real
+//   account carried the NEXT plan day's chapters (ahead-of-plan write), so a
+//   chapter-ledger rule closed 12/01 and 12/02 wrongly and analyseCatchUp()
+//   then returned kind='on_track' for a reader 7 days behind.
 //
-//   completedRefs === null means no ledger is available: nothing can be
-//   proven read, so every day reports completed = false. (Callers wanting the
-//   old date-ledger semantics keep using analyseCatchUp's completedDates path;
-//   this resolver deliberately has none.)
+//   completedDates === null means no ledger is available: nothing can be
+//   proven read, so every day reports completed = false (fail-open on
+//   display, never a false completion).
 //
 //   A day with no refs — before the plan starts is never iterated (the walk
 //   begins at startDate), after the plan ended is omitted, an empty scheduled
@@ -55,7 +55,7 @@ export interface PlanDayStatus {
   date: string
   /** The chapters the plan scheduled for that day, in plan order. */
   refs: string[]
-  /** True when every one of `refs` appears in completedRefs. */
+  /** True when a reading_sessions row carries this day's date_local. */
   completed: boolean
 }
 
@@ -72,8 +72,14 @@ export interface PlanDayStatus {
  *                      used; pass `started_at.split('T')[0]`
  * @param today         the reader's current reading date (from readingDate(),
  *                      05:00 HKT cutoff), inclusive
- * @param completedRefs every chapter_ref present in this enrollment's
- *                      reading_sessions; null when no ledger is available, in
+ * @param completedDates every date_local present in this enrollment's
+ *                      reading_sessions. A plan day D is COMPLETED iff the
+ *                      reader has a row with date_local == D — the DATE
+ *                      ledger decides completion, never chapter_ref: from
+ *                      2026-11-30 on every session of the real account
+ *                      carried the NEXT plan day's chapters (ahead-of-plan
+ *                      write), so a chapter-ledger rule closed 12/01 and
+ *                      12/02 wrongly. null when no ledger is available, in
  *                      which case completed is false for every day
  * @returns days in ascending date order from startDate to today (inclusive);
  *          days the plan never scheduled are omitted
@@ -82,7 +88,7 @@ export function planDayStatuses(
   plan: Map<string, string[]>,
   startDate: string,
   today: string,
-  completedRefs: Set<string> | null,
+  completedDates: Set<string> | null,
 ): PlanDayStatus[] {
   const start = startDate.split('T')[0]
   if (!start || !today) return []
@@ -93,8 +99,7 @@ export function planDayStatuses(
   for (let d = start; daysBetween(d, today) >= 0; d = addDays(d, 1)) {
     const refs = plan.get(d)
     if (!refs || refs.length === 0) continue // plan had not started / had ended
-    const completed =
-      completedRefs !== null && refs.every((r) => completedRefs.has(r))
+    const completed = completedDates !== null && completedDates.has(d)
     // Copied, never aliased: a surface that mutates its day's refs must not
     // reach back into the caller's plan map (both surfaces read the same map).
     out.push({ date: d, refs: [...refs], completed })
@@ -107,9 +112,9 @@ export function owedPlanDays(
   plan: Map<string, string[]>,
   startDate: string,
   today: string,
-  completedRefs: Set<string> | null,
+  completedDates: Set<string> | null,
 ): PlanDayStatus[] {
-  return planDayStatuses(plan, startDate, today, completedRefs).filter(
+  return planDayStatuses(plan, startDate, today, completedDates).filter(
     (day) => !day.completed,
   )
 }

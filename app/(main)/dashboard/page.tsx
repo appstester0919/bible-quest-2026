@@ -575,14 +575,19 @@ export default function DashboardPage() {
           <CatchUpCard
             enrollment={enrollment}
             books={books}
+            // DATE ledger only: the card's owed-day lines, headline counts and
+            // href all come from analyseCatchUp / planDayStatuses, which close
+            // a plan day iff a reading_sessions row carries that day's
+            // date_local. The chapter_ref set must NOT decide completion — on
+            // the real account every session from 11/30 carried the NEXT plan
+            // day's chapters (ahead-of-plan write), and the old chapter-ledger
+            // rule closed 12/01 and 12/02 wrongly, telling a reader 7 days
+            // behind that they were on track. Sessions are already filtered to
+            // the current enrollment by the SELECT above (two cohorts exist in
+            // the real ledger: 997 historical rows + 91 current).
             completedDates={Array.from(
               new Set(sessions.map((s) => s.date_local)),
             )}
-            // Same sessions, same SELECT — the chapter ledger. The card needs
-            // it because date_local alone cannot tell whether a plan day's own
-            // chapters were the ones actually read (an ahead-of-plan write
-            // books tomorrow's lesson onto today and orphans today's chapters).
-            completedRefs={sessions.map((s) => s.chapter_ref)}
           />
         )}
 

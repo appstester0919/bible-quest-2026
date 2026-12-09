@@ -41,13 +41,6 @@ interface Props {
   enrollment: EnrollmentLite & { id: string; chapters_per_day: number }
   books: BookMeta[]
   completedDates: string[]
-  /** Every chapter_ref in this enrollment's reading_sessions (the dashboard
-      already selects it — no extra query). When present the analysis compares
-      the plan against the ledger CHAPTER BY CHAPTER, so a day whose sessions
-      hold the wrong chapters (an ahead-of-plan write booked yesterday's date)
-      still contributes the chapters that day actually owes. Omitted, the old
-      date-based behaviour is unchanged. */
-  completedRefs?: string[]
 }
 
 const D = (s: string) =>
@@ -170,12 +163,7 @@ function ConfirmDialog({
   )
 }
 
-export function CatchUpCard({
-  enrollment,
-  books,
-  completedDates,
-  completedRefs,
-}: Props) {
+export function CatchUpCard({ enrollment, books, completedDates }: Props) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState<{
@@ -206,30 +194,19 @@ export function CatchUpCard({
   )
   const planFor = (d: string): string[] => plan.get(d) ?? []
 
-  // Chapter ledger from the sessions the dashboard already fetched. A
-  // date_local is evidence SOMETHING was read that day, not that the PLAN's
-  // chapters for that day were — a reader who ran ahead had today's lesson
-  // booked against yesterday, which left yesterday's own chapters in no session
-  // at all and permanently un-offered. Passing the ledger makes the analysis
-  // subtract read chapters individually instead of closing whole days.
-  const completedRefSet = useMemo(
-    () => (completedRefs ? new Set(completedRefs) : undefined),
-    [completedRefs],
-  )
-
+  // DATE-ledger analysis only. The chapter ledger must never decide day
+  // completion: on the real account every session from 11/30 carried the NEXT
+  // plan day's chapters (ahead-of-plan write), and the old chapter-ledger rule
+  // closed 12/01 and 12/02 wrongly — analyseCatchUp() then returned
+  // kind='on_track' for a reader 7 days behind. An unpaid day owes its FULL
+  // planned refs (no subtraction of chapters read on other dates).
   const analysis = useMemo<CatchUpCase>(
     () =>
       books.length === 0
         ? { kind: 'on_track' }
-        : analyseCatchUp(
-            enrollment.started_at,
-            today,
-            completedDates,
-            planFor,
-            completedRefSet,
-          ),
+        : analyseCatchUp(enrollment.started_at, today, completedDates, planFor),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [enrollment, books, completedDates, completedRefSet, today],
+    [enrollment, books, completedDates, today],
   )
 
   // The chapters this anchor is actually about — the run of days being
@@ -332,8 +309,7 @@ export function CatchUpCard({
     // Today's own chapters ride along only while today is still unread —
     // appending a day the reader already completed is precisely what the card
     // promises not to do, and it silently doubles the reading.
-    const includeToday =
-      !analysis.todayCompleted && analysis.today.length > 0
+    const includeToday = !analysis.todayCompleted && analysis.today.length > 0
     // Display order: day order, then today — the same order the lines show.
     // (groupRefsByBook stays for the small/reanchor branches' reading queue;
     // a catch-up href in day order loads chapters chronologically, which is

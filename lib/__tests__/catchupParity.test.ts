@@ -19,7 +19,11 @@ import { describe, expect, it } from 'vitest'
 import { BIBLE_BOOKS } from '../bible/books'
 import { planForReadingDay, planRefDates } from '../bible/todayRefs'
 import { analyseCatchUp } from '../readingProgress'
-import { formatOwedDayLine, formatOwedDayLines, planDayStatuses } from '../planDayStatus'
+import {
+  formatOwedDayLine,
+  formatOwedDayLines,
+  planDayStatuses,
+} from '../planDayStatus'
 import { parseRefQueue } from '../readListMode'
 import { formatReadingPlanFull } from '../chineseBibleAbbreviations'
 import type { BookMeta } from '../bible/lookup'
@@ -41,16 +45,37 @@ const START = '2026-12-01'
 // The plan, built exactly as the Calendar builds it (planForReadingDay).
 const PLAN = planForReadingDay(ENROLLMENT, BOOKS, TODAY)
 
-const DAY4 = ['馬太福音 7', '馬太福音 8', '創世記 16', '創世記 17', '創世記 18', '創世記 19', '創世記 20']
-const DAY5 = ['馬太福音 9', '馬太福音 10', '創世記 21', '創世記 22', '創世記 23', '創世記 24', '創世記 25']
+const DAY4 = [
+  '馬太福音 7',
+  '馬太福音 8',
+  '創世記 16',
+  '創世記 17',
+  '創世記 18',
+  '創世記 19',
+  '創世記 20',
+]
+const DAY5 = [
+  '馬太福音 9',
+  '馬太福音 10',
+  '創世記 21',
+  '創世記 22',
+  '創世記 23',
+  '創世記 24',
+  '創世記 25',
+]
 
 // Ledger: days 1–3 fully read (each chapter booked on its own day, as
 // markDayCompleteBatch writes it), day 4 skipped, day 5 unread.
+//
+// The DATE ledger decides completion (2026-12-10 rule): a plan day is closed
+// iff a session carries that day's date_local. The chapter set below is kept
+// because it documents what was read, but it must never close a day.
 const LEDGER = new Set<string>([
   ...(PLAN.get('2026-12-01') ?? []),
   ...(PLAN.get('2026-12-02') ?? []),
   ...(PLAN.get('2026-12-03') ?? []),
 ])
+const COMPLETED_DATES = ['2026-12-01', '2026-12-02', '2026-12-03']
 
 // The one owed chapter set all three surfaces must agree on: day 4 + today.
 const EXPECTED_SET = new Set<string>([...DAY4, ...DAY5])
@@ -64,7 +89,12 @@ describe('synthetic parallel enrollment — plan sanity', () => {
 
 describe('surface 1: Calendar day detail (formatReadingPlanFull per plan day)', () => {
   it('the shared resolver agrees with the calendar on every day and its completion', () => {
-    const statuses = planDayStatuses(PLAN, START, TODAY, LEDGER)
+    const statuses = planDayStatuses(
+      PLAN,
+      START,
+      TODAY,
+      new Set(COMPLETED_DATES),
+    )
     expect(statuses.map((d) => d.date)).toEqual([
       '2026-12-01',
       '2026-12-02',
@@ -72,12 +102,20 @@ describe('surface 1: Calendar day detail (formatReadingPlanFull per plan day)', 
       '2026-12-04',
       '2026-12-05',
     ])
-    expect(statuses.map((d) => d.completed)).toEqual([true, true, true, false, false])
+    expect(statuses.map((d) => d.completed)).toEqual([
+      true,
+      true,
+      true,
+      false,
+      false,
+    ])
 
     // Each day's detail wording is exactly the calendar's selected-day text.
     for (const s of statuses) {
       expect(s.refs).toEqual(PLAN.get(s.date))
-      expect(formatReadingPlanFull(s.refs)).toBe(formatReadingPlanFull(PLAN.get(s.date)!))
+      expect(formatReadingPlanFull(s.refs)).toBe(
+        formatReadingPlanFull(PLAN.get(s.date)!),
+      )
     }
 
     // The resolver's owed days (12-04 + today 12-05) are exactly the chapter
@@ -91,9 +129,8 @@ describe('surface 2: Dashboard CatchUpCard owed-day lines + href', () => {
   const analysis = analyseCatchUp(
     ENROLLMENT.started_at,
     TODAY,
-    ['2026-12-01', '2026-12-02', '2026-12-03'], // completedDates (date ledger)
+    COMPLETED_DATES, // completedDates (the DATE ledger — the only one)
     (d) => PLAN.get(d) ?? [],
-    LEDGER, // chapter ledger — the dashboard passes this
   )
 
   // The card composes its displayed set exactly as CatchUpCard.tsx does:
@@ -102,9 +139,14 @@ describe('surface 2: Dashboard CatchUpCard owed-day lines + href', () => {
   // day, not a gap — see analyseCatchUp's doc note), and arrives through
   // analysis.today / analysis.todayCompleted instead. The parity that matters
   // is the composed set: resolver ∪ today === card ∪ today === read queue.
-  const owedElapsed = analysis.kind === 'catch_up' ? analysis.owedDays.filter((d) => !d.completed) : []
+  const owedElapsed =
+    analysis.kind === 'catch_up'
+      ? analysis.owedDays.filter((d) => !d.completed)
+      : []
   const includeToday =
-    analysis.kind === 'catch_up' && !analysis.todayCompleted && analysis.today.length > 0
+    analysis.kind === 'catch_up' &&
+    !analysis.todayCompleted &&
+    analysis.today.length > 0
   const cardRefs = [
     ...owedElapsed.flatMap((d) => d.refs),
     ...(includeToday ? analysis.today : []),
@@ -132,7 +174,9 @@ describe('surface 2: Dashboard CatchUpCard owed-day lines + href', () => {
     expect(new Set(cardRefs)).toEqual(EXPECTED_SET)
     // buildCatchUpHref's shape, asserted on the refs payload itself.
     const href = `/read?today=1&refs=${cardRefs.map(encodeURIComponent).join(',')}`
-    const decoded = new URL(href, 'http://localhost').searchParams.get('refs')!.split(',')
+    const decoded = new URL(href, 'http://localhost').searchParams
+      .get('refs')!
+      .split(',')
     expect(new Set(decoded)).toEqual(EXPECTED_SET)
   })
 
@@ -157,10 +201,7 @@ describe('surface 3: read page chapter queue from the card href', () => {
   // the queue exactly as the page does (one entry per ref, in URL order),
   // then the completion write-back attribution (refDates → date_local).
   const hrefRefs = [...EXPECTED_SET].slice() // day-4 first, then today (card order)
-  const ordered = [
-    ...PLAN.get('2026-12-04')!,
-    ...PLAN.get('2026-12-05')!,
-  ]
+  const ordered = [...PLAN.get('2026-12-04')!, ...PLAN.get('2026-12-05')!]
 
   it('the queue contains exactly the href chapters, in the given order', () => {
     // Uses the REAL read-page parser (lib/readListMode.ts), not a mirror.
@@ -198,7 +239,9 @@ describe('surface 3: read page chapter queue from the card href', () => {
       const d = map.get(ref)!
       groups.set(d, [...(groups.get(d) ?? []), ref])
     }
-    const bannerLines = [...groups.entries()].map(([d, refs]) => formatOwedDayLine(d, refs))
+    const bannerLines = [...groups.entries()].map(([d, refs]) =>
+      formatOwedDayLine(d, refs),
+    )
     expect(bannerLines).toEqual([
       '12/4 馬太福音 7-8 / 創世記 16-20',
       '12/5 馬太福音 9-10 / 創世記 21-25',
@@ -209,9 +252,20 @@ describe('surface 3: read page chapter queue from the card href', () => {
 describe('three-way parity: ONE set, three surfaces', () => {
   it('calendar day refs = card lines = href refs = read queue chapters', () => {
     // Surface 1 — the shared resolver (what the Calendar's completion state
-    // and progress count now derive from, chapter granularity).
-    const statuses = planDayStatuses(PLAN, START, TODAY, LEDGER)
-    expect(statuses.map((d) => d.completed)).toEqual([true, true, true, false, false])
+    // and progress count now derive from, DATE granularity).
+    const statuses = planDayStatuses(
+      PLAN,
+      START,
+      TODAY,
+      new Set(COMPLETED_DATES),
+    )
+    expect(statuses.map((d) => d.completed)).toEqual([
+      true,
+      true,
+      true,
+      false,
+      false,
+    ])
     const calendarOwed = statuses.filter((d) => !d.completed) // 12-04 AND 12-05
 
     // Surface 2 — the card's analysis (same ledger, same plan). Its owedDays
@@ -219,9 +273,8 @@ describe('three-way parity: ONE set, three surfaces', () => {
     const analysis = analyseCatchUp(
       ENROLLMENT.started_at,
       TODAY,
-      ['2026-12-01', '2026-12-02', '2026-12-03'],
+      COMPLETED_DATES,
       (d) => PLAN.get(d) ?? [],
-      LEDGER,
     )
     if (analysis.kind !== 'catch_up') throw new Error('expected catch_up')
     const cardOwedElapsed = analysis.owedDays.filter((d) => !d.completed) // 12-04
@@ -236,7 +289,10 @@ describe('three-way parity: ONE set, three surfaces', () => {
 
     // Surface 3 — the read queue built from the card href.
     const hrefSet = new Set(cardSet)
-    const queueSet = new Set([...PLAN.get('2026-12-04')!, ...PLAN.get('2026-12-05')!])
+    const queueSet = new Set([
+      ...PLAN.get('2026-12-04')!,
+      ...PLAN.get('2026-12-05')!,
+    ])
     expect(hrefSet).toEqual(queueSet)
     expect(hrefSet).toEqual(EXPECTED_SET)
 
@@ -254,13 +310,18 @@ describe('three-way parity: ONE set, three surfaces', () => {
     // refs inside each day line follow the plan's own NT-then-OT schedule
     // (the card feeds the helper its per-day plan refs; a flat href list
     // grouped by first-visit order would reorder books within a day).
-    const orderedCardSet = [...PLAN.get('2026-12-04')!, ...PLAN.get('2026-12-05')!]
+    const orderedCardSet = [
+      ...PLAN.get('2026-12-04')!,
+      ...PLAN.get('2026-12-05')!,
+    ]
     const readGroups = new Map<string, string[]>()
     for (const ref of orderedCardSet) {
       const d = map.get(ref)!
       readGroups.set(d, [...(readGroups.get(d) ?? []), ref])
     }
-    const readLines = [...readGroups.entries()].map(([d, refs]) => formatOwedDayLine(d, refs))
+    const readLines = [...readGroups.entries()].map(([d, refs]) =>
+      formatOwedDayLine(d, refs),
+    )
     expect(readLines).toEqual([
       '12/4 馬太福音 7-8 / 創世記 16-20',
       '12/5 馬太福音 9-10 / 創世記 21-25',

@@ -139,34 +139,30 @@ export default function CalendarPage() {
   }, [enrollment, books])
 
   const completedDays = useMemo(() => {
-    // Chapter granularity, via the SAME resolver the dashboard catch-up card
-    // and the read page use (lib/planDayStatus). The old rule closed a day as
-    // soon as ANY session carried its date_local — but a date_local is only
-    // evidence SOMETHING was read that day. When a reader runs ahead
-    // (markDayCompleteBatch books 12-02's chapters against 12-01), the date
-    // ledger marked 12-01 done while its own chapters — 馬太 25,26 + 出埃及記
-    // 11-15 on the real account — sat in no session at all, and the tile
-    // showed a day finished that was never read.
-    //
-    // A day now counts complete only when EVERY ref the plan scheduled for it
-    // appears in the ledger. Clicking 「標記完成」 still works unchanged:
-    // markDayCompleteBatch (lib/actions.ts) writes that day's own refs into
-    // reading_sessions with its date_local, so the chapter ledger sees them and
-    // the day closes immediately after the button.
+    // DATE granularity, via the SAME resolver the dashboard catch-up card and
+    // the read page use (lib/planDayStatus). A plan day D is COMPLETED iff a
+    // reading_sessions row carries D's date_local — the date ledger decides
+    // completion, never chapter_ref. The old chapter-ledger rule closed 12/01
+    // and 12/02 wrongly on the real account (from 11/30 every session carried
+    // the NEXT plan day's chapters — an ahead-of-plan write), so a reader 7
+    // days behind was told they were on track. Clicking 「標記完成」 still works
+    // unchanged: markDayCompleteBatch writes that day's own refs into
+    // reading_sessions with its date_local, so the date ledger sees them and
+    // the tile closes immediately after the button.
     //
     // Defensive: only count sessions for the CURRENT enrollment — stale rows
     // from a previous plan must not close this plan's days.
     if (!enrollment) return new Set<string>()
-    const completedRefs = new Set<string>()
+    const completedDates = new Set<string>()
     sessions.forEach((s) => {
       if (enrollment && s.enrollment_id === enrollment.id) {
-        completedRefs.add(s.chapter_ref)
+        completedDates.add(s.date_local)
       }
     })
     const startDate = (enrollment.started_at ?? '').split('T')[0]
     if (!startDate) return new Set<string>()
     return new Set(
-      planDayStatuses(plan, startDate, hktToday, completedRefs)
+      planDayStatuses(plan, startDate, hktToday, completedDates)
         .filter((day) => day.completed)
         .map((day) => day.date),
     )
