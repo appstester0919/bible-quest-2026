@@ -39,7 +39,6 @@ interface Enrollment {
   total_days: number
   status: string
   started_at?: string
-  created_at?: string
   reading_order?: string | null
   // Issue #6: custom start position fields
   start_book_index?: number
