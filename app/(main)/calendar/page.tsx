@@ -6,6 +6,7 @@ import 'react-calendar/dist/Calendar.css'
 import { formatReadingPlanFull } from '@/lib/chineseBibleAbbreviations'
 import { createClient } from '@/lib/supabase/client'
 import { getBooksMeta, type BookMeta } from '@/lib/bible/lookup'
+import { ENROLLMENT_COLUMNS, READING_SESSION_COLUMNS } from '@/lib/bible/columns'
 import { planForReadingDay } from '@/lib/bible/todayRefs'
 import { planDayStatuses } from '@/lib/planDayStatus'
 import { celebrate } from '@/lib/confetti'
@@ -26,8 +27,19 @@ interface Enrollment {
   total_days: number
   chapters_per_day: number
   status: string
-  created_at: string
   started_at: string
+  // Plan-generator fields. planForReadingDay() reads these, so the SELECT
+  // must include them - narrowing the query to the fields above would
+  // SILENTLY reset every plan to the 創世記 / 馬太福音 defaults.
+  //
+  // There is NO created_at column on user_plan_enrollments (verified against
+  // the live PostgREST schema), so it is not declared here.
+  start_book_index?: number
+  start_chapter?: number
+  nt_start_book_index?: number
+  ot_start_book_index?: number
+  nt_start_chapter?: number
+  ot_start_chapter?: number
 }
 
 interface ReadingSession {
@@ -92,14 +104,29 @@ export default function CalendarPage() {
       }
       setUser(authUser)
 
-      const { data: enrollmentData, error: enrollmentError } = await supabase
-        .from('user_plan_enrollments')
-        .select('*')
-        .eq('user_id', authUser.id)
-        .eq('status', 'active')
-        .order('started_at', { ascending: false })
-        .limit(1)
-        .maybeSingle()
+      // The enrollment query and the book index are independent, so run them
+      // together rather than one after the other (the calendar page paid
+      // every round-trip serially). The sessions query depends on the
+      // enrollment id, so it stays after.
+      //
+      // supabase-js cannot infer row types from a dynamic column string
+      // (it falls back to GenericStringError), so the row is cast here.
+      const [{ data: enrollmentRaw, error: enrollmentError }, bibleJson] =
+        await Promise.all([
+          supabase
+            .from('user_plan_enrollments')
+            .select(ENROLLMENT_COLUMNS)
+            .eq('user_id', authUser.id)
+            .eq('status', 'active')
+            .order('started_at', { ascending: false })
+            .limit(1)
+            .maybeSingle(),
+          // Book index only (~2 KB). This used to pull the whole 4.2 MB
+          // /bible-data.json just to render the book grid.
+          // See scripts/split-bible-data.mjs.
+          fetch('/bible-index.json').then((r) => r.json()),
+        ])
+      const enrollmentData = enrollmentRaw as any
 
       if (enrollmentError) {
         console.error('[calendar] enrollment error:', enrollmentError)
@@ -107,6 +134,7 @@ export default function CalendarPage() {
       } else {
         setEnrollment(enrollmentData)
       }
+      setBooks(getBooksMeta(bibleJson))
 
       // Every session for the current enrollment. A bare SELECT is silently
       // capped at PostgREST's max-rows (~1000 in production; this reader has
@@ -118,19 +146,12 @@ export default function CalendarPage() {
             () =>
               supabase
                 .from('reading_sessions')
-                .select('*')
+                .select(READING_SESSION_COLUMNS)
                 .eq('enrollment_id', enrollmentData.id),
             'calendar.fetch',
           )
         : { rows: [] as ReadingSession[] }
       setSessions(sessionsData)
-
-      // Book index only (~2 KB). This used to pull the whole 4.2 MB
-      // /bible-data.json just to render the book grid.
-      // See scripts/split-bible-data.mjs.
-      const res = await fetch('/bible-index.json')
-      const bibleJson = await res.json()
-      setBooks(getBooksMeta(bibleJson))
       setLoading(false)
     }
     fetchData()
