@@ -454,8 +454,9 @@ export default function ReadPage() {
       setEnrollment(enrollmentData as Enrollment)
       if (sessionsRows) setSessions(sessionsRows)
 
-      // Load bible data — reuse the shared cached loader so /bible-data.json is
-      // downloaded and parsed exactly once (getChapter() uses the same cache).
+      // Load the book index — ~2 KB. The corpus itself is served one chapter
+      // at a time (/bible-data/<abbr>/<abbr><ch>.json), so this no longer
+      // pulls the old 4.2 MB /bible-data.json monolith.
       const bible = await loadBible()
       setBooks(bible.books)
 
@@ -863,10 +864,10 @@ export default function ReadPage() {
     const endIdx = books.findIndex((b) => b.abbr === effEndBook.abbr)
 
     // Build the full (book, chapter) list first, then resolve the verses in
-    // bounded-concurrency batches. A single 1189-wide Promise.all would, on a
-    // cold cache, make every concurrent getChapter() miss loadBible()'s `_bibleCache`
-    // and issue 1189 simultaneous 4.2 MB /bible-data.json fetches. 50 keeps the
-    // warm-cache microtask path fast while capping the worst case.
+    // bounded-concurrency batches. A single 1189-wide Promise.all would fire
+    // 1189 simultaneous requests; 50 keeps the warm-cache microtask path fast
+    // while capping the worst case. Each request is now a single ~2.6 KB
+    // chapter file, not the old 4.2 MB /bible-data.json monolith.
     const targets: { book: BookMeta; chapter: number }[] = []
     for (let bi = startIdx; bi <= endIdx; bi++) {
       const book = books[bi]
@@ -922,11 +923,11 @@ export default function ReadPage() {
   }
 
   // ─── Scroll-driven adjacent-chapter loading ─────────────────────────────
-  // `chapters` is NOT a fetch cache — loadBible() already pulled the entire
-  // 1189-chapter corpus into a module-scope cache before the user touched any
-  // selector, and getChapter() is an in-memory lookup against it. So "loading
-  // the next chapter" is a synchronous state push, not a network request; the
-  // only async in the append path is awaiting the already-warm promise.
+  // `chapters` is NOT a fetch cache — getChapter() caches each chapter it has
+  // already fetched in a module-scope map, so "loading the next chapter" is a
+  // synchronous state push for anything already fetched, and a single ~2.6 KB
+  // request for a chapter not yet seen. The corpus is no longer pulled into
+  // memory wholesale (that was the old 4.2 MB /bible-data.json behaviour).
   //
   // Latest-value mirrors for the observer callbacks below. IntersectionObserver
   // callbacks are registered once per effect run and would otherwise close over
@@ -1119,12 +1120,11 @@ export default function ReadPage() {
   //
   // pendingNavRef carries the chapter key we are stepping TO across the await
   // inside appendAdjacent. The effect below moves currentChapterIdx the moment
-  // that entry exists in audioQueue. getChapter is an in-memory lookup against
-  // the corpus loadBible() already warmed (see the note above the scroll
-  // loader), so the await settles in a microtask and React batches the queue
+  // that entry exists in audioQueue. getChapter() caches per chapter, so a
+  // chapter already seen settles in a microtask and React batches the queue
   // growth with the pointer move into one render — the button is never dead
   // for a perceptible beat. Were the path ever cold, the pending target still
-  // lands correctly; it is merely later.
+  // lands correctly; it is merely later (one ~2.6 KB request).
   const pendingNavRef = useRef<{ dir: 1 | -1; key: string } | null>(null)
   const navRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(
@@ -1954,7 +1954,9 @@ export default function ReadPage() {
                     detail use — the reader can verify this page loaded exactly
                     the chapters the card promised, not a collapsed run. */}
                 {listActive && owedBannerLines.length > 1 ? (
-                  <ul style={{ listStyle: 'none', margin: '6px 0 0', padding: 0 }}>
+                  <ul
+                    style={{ listStyle: 'none', margin: '6px 0 0', padding: 0 }}
+                  >
                     {owedBannerLines.map((line) => (
                       <li key={line}>{line}</li>
                     ))}

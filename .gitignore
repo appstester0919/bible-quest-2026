@@ -54,6 +54,11 @@ coverage/
 # TTS render in progress (partial mp3 writes)
 *.part
 
+# Generated from public/bible-data.json by scripts/split-bible-data.mjs
+# (npm prebuild / predev). Source of truth stays public/bible-data.json.
+public/bible-index.json
+public/bible-data/
+
 # Misc
 *.tgz
 .cache/

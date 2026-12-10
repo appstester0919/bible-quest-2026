@@ -1,61 +1,118 @@
 /**
  * Bible data lookup utilities.
- * bible-data.json format:
- *   { books: [{ a: abbr, n: name, c: chapters }, ...], data: { abbr: { chapterNum: [[verseNum, text], ...] } } }
+ *
+ * The corpus is served as a tiny index plus one file per chapter:
+ *   /bible-index.json              -> { books: [...] }          (~2 KB)
+ *   /bible-data/<abbr>/<abbr><ch>.json -> { c, v }        (~3.5 KB each)
+ * generated from public/bible-data.json by scripts/split-bible-data.mjs.
+ *
+ * WHY: the old loader pulled the whole 4.2 MB /bible-data.json to render one
+ * day (and /dashboard + /calendar pulled all 4.2 MB just to read 66 book
+ * records). Splitting cuts a normal read to ~2 KB + a few KB per chapter.
+ * See scripts/split-bible-data.mjs for the full rationale.
  */
 
-let _bibleCache: { books: BookMeta[]; data: Record<string, Record<string, [number, string][]>> } | null = null
-
 export interface BookMeta {
-  abbr: string   // 2-char abbr e.g. "創", "太"
-  name: string   // full name e.g. "創世記", "馬太福音"
+  abbr: string // 2-char abbr e.g. "創", "太"
+  name: string // full name e.g. "創世記", "馬太福音"
   chapters: number
   /** 0-based index in canonical order (創 = 0) */
   index: number
 }
 
+export interface BibleIndex {
+  books: BookMeta[]
+}
+
+let _bibleCache: BibleIndex | null = null
+
+/** In-memory cache of already-fetched chapters: "abbr/chapter" -> verses. */
+const _chapterCache = new Map<string, [number, string][]>()
+/** In-flight fetches, so N concurrent callers for the same chapter issue
+ *  ONE network request instead of N. */
+const _chapterInFlight = new Map<string, Promise<[number, string][]>>()
+
 /**
- * Shared cached loader for bible-data.json. Export so callers that only need
- * book metadata (e.g. the /read page) reuse this single fetch + parse instead
- * of issuing a second 4.2 MB download.
+ * Load the book index only. This is all the client needs for the book
+ * selector, the plan generator and the dashboard/calendar book grids.
+ *
+ * The old signature returned `{ books, data }` where `data` held the whole
+ * corpus; `data` is now always empty. Callers that used `bible.data` should
+ * use getChapter() instead.
  */
-export async function loadBible(): Promise<{ books: BookMeta[]; data: Record<string, Record<string, [number, string][]>> }> {
-  if (_bibleCache) return _bibleCache
-  const res = await fetch('/bible-data.json')
+export async function loadBible(): Promise<{
+  books: BookMeta[]
+  /** @deprecated always empty — use getChapter() for verse text. */
+  data: Record<string, Record<string, [number, string][]>>
+}> {
+  if (_bibleCache) {
+    return { books: _bibleCache.books, data: {} }
+  }
+  const res = await fetch('/bible-index.json')
+  if (!res.ok) {
+    throw new Error(`bible-index.json fetch failed: ${res.status}`)
+  }
   const json = await res.json()
-  _bibleCache = {
-    books: json.books.map((b: { a: string; n: string; c: number }, i: number) => ({
+  const books: BookMeta[] = json.books.map(
+    (b: { a: string; n: string; c: number }, i: number) => ({
       abbr: b.a,
       name: b.n,
       chapters: b.c,
       index: i,
-    })),
-    data: json.data as Record<string, Record<string, [number, string][]>>,
-  }
-  return _bibleCache
+    }),
+  )
+  _bibleCache = { books }
+  return { books, data: {} }
 }
 
 /**
- * Synchronous lookup — callers must pass pre-loaded books from the component's own state.
- * For dashboard use, prefer useBibleData() hook or pass books from the same fetch.
- */
-
-/**
  * Get a single chapter's verses.
+ *
+ * Fetches /bible-data/<abbr>/<abbr><ch>.json on first use, then serves from
+ * an in-memory map. Concurrent calls for the same chapter share one request.
+ *
  * @param bookAbbr  2-char abbreviation e.g. "創", "太"
  * @param chapter   1-based chapter number
  * @returns Array of [verseNum, text] tuples
  */
-export async function getChapter(bookAbbr: string, chapter: number): Promise<[number, string][]> {
-  const bible = await loadBible()
-  const chapterData = bible.data[bookAbbr]?.[String(chapter)]
-  return chapterData ?? []
+export async function getChapter(
+  bookAbbr: string,
+  chapter: number,
+): Promise<[number, string][]> {
+  const key = `${bookAbbr}/${chapter}`
+  const cached = _chapterCache.get(key)
+  if (cached) return cached
+
+  const pending = _chapterInFlight.get(key)
+  if (pending) return pending
+
+  const request = (async () => {
+    const res = await fetch(
+      `/bible-data/${bookAbbr}/${bookAbbr}${chapter}.json`,
+    )
+    if (!res.ok) {
+      throw new Error(`chapter fetch failed: ${key} (${res.status})`)
+    }
+    const json = await res.json()
+    const verses = json.v as [number, string][]
+    _chapterCache.set(key, verses)
+    return verses
+  })()
+
+  _chapterInFlight.set(key, request)
+  try {
+    return await request
+  } finally {
+    _chapterInFlight.delete(key)
+  }
 }
 
 /**
  * Get all books metadata (synced, for use in components that already loaded bible data).
  */
-export function getBooksMeta(bibleJson: { books: { a: string; n: string; c: number }[] }): BookMeta[] {
+export function getBooksMeta(bibleJson: {
+  books: { a: string; n: string; c: number }[]
+}): BookMeta[] {
   return bibleJson.books.map((b, i) => ({
     abbr: b.a,
     name: b.n,

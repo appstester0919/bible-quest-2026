@@ -125,7 +125,10 @@ export default function CalendarPage() {
         : { rows: [] as ReadingSession[] }
       setSessions(sessionsData)
 
-      const res = await fetch('/bible-data.json')
+      // Book index only (~2 KB). This used to pull the whole 4.2 MB
+      // /bible-data.json just to render the book grid.
+      // See scripts/split-bible-data.mjs.
+      const res = await fetch('/bible-index.json')
       const bibleJson = await res.json()
       setBooks(getBooksMeta(bibleJson))
       setLoading(false)
