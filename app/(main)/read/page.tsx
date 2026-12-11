@@ -20,6 +20,7 @@ import { checkInAllMyGroups } from '@/lib/groupActions'
 import { useRouter } from 'next/navigation'
 import ThemeToggle from '@/components/ThemeToggle'
 import { getChapter, loadBible, type BookMeta } from '@/lib/bible/lookup'
+import { ENROLLMENT_COLUMNS, READING_SESSION_COLUMNS } from '@/lib/bible/columns'
 import { celebrate } from '@/lib/confetti'
 import { readingDate } from '@/lib/readingDate'
 import { fetchAllReadingSessions } from '@/lib/readingSessionsScan'
@@ -212,7 +213,20 @@ interface Enrollment {
   chapters_per_day: number
   status: string
   started_at?: string
-  created_at?: string
+  // Plan-generator fields. planForReadingDay() / planRefDates() /
+  // todayRequiredRefs() read these, so the SELECT must include them:
+  // narrowing the query to the fields above would SILENTLY reset every
+  // plan to the 創世記 / 馬太福音 defaults.
+  //
+  // There is NO created_at column on user_plan_enrollments (verified
+  // against the live PostgREST schema), so it is not declared here.
+  reading_order?: string | null
+  start_book_index?: number
+  start_chapter?: number
+  nt_start_book_index?: number
+  ot_start_book_index?: number
+  nt_start_chapter?: number
+  ot_start_chapter?: number
 }
 interface ReadingSession {
   id: string
@@ -422,28 +436,46 @@ export default function ReadPage() {
         return
       }
 
-      const { data: statsData } = await supabase
-        .from('user_stats')
-        .select('current_streak, total_xp, level')
-        .eq('user_id', authUser.id)
-        .single()
-      const { data: enrollmentData } = await supabase
-        .from('user_plan_enrollments')
-        .select('*')
-        .eq('user_id', authUser.id)
-        .eq('status', 'active')
-        .maybeSingle()
+      // These three are independent of each other, so run them together
+      // instead of waiting for each round-trip in turn. The read page used
+      // to pay 5 serial round-trips (getUser -> user_stats ->
+      // user_plan_enrollments -> reading_sessions -> bible data); dashboard
+      // already parallelises its first four, the read page did not.
+      const [statsRes, enrollmentRes, bible] = await Promise.all([
+        supabase
+          .from('user_stats')
+          .select('current_streak, total_xp, level')
+          .eq('user_id', authUser.id)
+          .single(),
+        supabase
+          .from('user_plan_enrollments')
+          .select(ENROLLMENT_COLUMNS)
+          .eq('user_id', authUser.id)
+          .eq('status', 'active')
+          .maybeSingle(),
+        // Book index - ~2 KB. The corpus itself is served one chapter at a
+        // time (/bible-data/<abbr>/<abbr><ch>.json), so this no longer
+        // pulls the old 4.2 MB /bible-data.json monolith.
+        loadBible(),
+      ])
+      // supabase-js cannot infer row types from a dynamic column string
+      // (it falls back to GenericStringError), so the results are cast here.
+      // The column lists themselves are verified against the live schema.
+      const statsData = statsRes.data as any
+      const enrollmentData = enrollmentRes.data as any
+
       // Every session for the current enrollment, paged below PostgREST's
       // max-rows cap (~1000). The list feeds `sessions` state and the
       // today-session lookup below; a capped first page could hide today's
       // rows behind older ones for a reader with 2000+ sessions.
+      // Only 4 of the 11 columns are read (see lib/bible/columns.ts).
       const sessionsRows = enrollmentData
         ? (
             await fetchAllReadingSessions<ReadingSession>(
               () =>
                 supabase
                   .from('reading_sessions')
-                  .select('*')
+                  .select(READING_SESSION_COLUMNS)
                   .eq('enrollment_id', enrollmentData.id),
               'read.fetch',
             )
@@ -453,10 +485,6 @@ export default function ReadPage() {
       setProfile(statsData as Profile)
       setEnrollment(enrollmentData as Enrollment)
       if (sessionsRows) setSessions(sessionsRows)
-
-      // Load bible data — reuse the shared cached loader so /bible-data.json is
-      // downloaded and parsed exactly once (getChapter() uses the same cache).
-      const bible = await loadBible()
       setBooks(bible.books)
 
       // Parse URL params for auto-loading (?today=1&refs=創 1,創 2)
@@ -863,10 +891,10 @@ export default function ReadPage() {
     const endIdx = books.findIndex((b) => b.abbr === effEndBook.abbr)
 
     // Build the full (book, chapter) list first, then resolve the verses in
-    // bounded-concurrency batches. A single 1189-wide Promise.all would, on a
-    // cold cache, make every concurrent getChapter() miss loadBible()'s `_bibleCache`
-    // and issue 1189 simultaneous 4.2 MB /bible-data.json fetches. 50 keeps the
-    // warm-cache microtask path fast while capping the worst case.
+    // bounded-concurrency batches. A single 1189-wide Promise.all would fire
+    // 1189 simultaneous requests; 50 keeps the warm-cache microtask path fast
+    // while capping the worst case. Each request is now a single ~2.6 KB
+    // chapter file, not the old 4.2 MB /bible-data.json monolith.
     const targets: { book: BookMeta; chapter: number }[] = []
     for (let bi = startIdx; bi <= endIdx; bi++) {
       const book = books[bi]
@@ -922,11 +950,11 @@ export default function ReadPage() {
   }
 
   // ─── Scroll-driven adjacent-chapter loading ─────────────────────────────
-  // `chapters` is NOT a fetch cache — loadBible() already pulled the entire
-  // 1189-chapter corpus into a module-scope cache before the user touched any
-  // selector, and getChapter() is an in-memory lookup against it. So "loading
-  // the next chapter" is a synchronous state push, not a network request; the
-  // only async in the append path is awaiting the already-warm promise.
+  // `chapters` is NOT a fetch cache — getChapter() caches each chapter it has
+  // already fetched in a module-scope map, so "loading the next chapter" is a
+  // synchronous state push for anything already fetched, and a single ~2.6 KB
+  // request for a chapter not yet seen. The corpus is no longer pulled into
+  // memory wholesale (that was the old 4.2 MB /bible-data.json behaviour).
   //
   // Latest-value mirrors for the observer callbacks below. IntersectionObserver
   // callbacks are registered once per effect run and would otherwise close over
@@ -1119,12 +1147,11 @@ export default function ReadPage() {
   //
   // pendingNavRef carries the chapter key we are stepping TO across the await
   // inside appendAdjacent. The effect below moves currentChapterIdx the moment
-  // that entry exists in audioQueue. getChapter is an in-memory lookup against
-  // the corpus loadBible() already warmed (see the note above the scroll
-  // loader), so the await settles in a microtask and React batches the queue
+  // that entry exists in audioQueue. getChapter() caches per chapter, so a
+  // chapter already seen settles in a microtask and React batches the queue
   // growth with the pointer move into one render — the button is never dead
   // for a perceptible beat. Were the path ever cold, the pending target still
-  // lands correctly; it is merely later.
+  // lands correctly; it is merely later (one ~2.6 KB request).
   const pendingNavRef = useRef<{ dir: 1 | -1; key: string } | null>(null)
   const navRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(
@@ -1954,7 +1981,9 @@ export default function ReadPage() {
                     detail use — the reader can verify this page loaded exactly
                     the chapters the card promised, not a collapsed run. */}
                 {listActive && owedBannerLines.length > 1 ? (
-                  <ul style={{ listStyle: 'none', margin: '6px 0 0', padding: 0 }}>
+                  <ul
+                    style={{ listStyle: 'none', margin: '6px 0 0', padding: 0 }}
+                  >
                     {owedBannerLines.map((line) => (
                       <li key={line}>{line}</li>
                     ))}

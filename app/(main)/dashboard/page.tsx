@@ -39,7 +39,6 @@ interface Enrollment {
   total_days: number
   status: string
   started_at?: string
-  created_at?: string
   reading_order?: string | null
   // Issue #6: custom start position fields
   start_book_index?: number
@@ -263,8 +262,10 @@ export default function DashboardPage() {
           })
         }
 
-        // Load bible data for plan computation
-        const res = await fetch('/bible-data.json')
+        // Load the book index for plan computation. This used to fetch the
+        // whole 4.2 MB /bible-data.json just to read 66 book records; the
+        // index is ~2 KB. See scripts/split-bible-data.mjs.
+        const res = await fetch('/bible-index.json')
         const bibleJson = await res.json()
         const booksMeta = getBooksMeta(bibleJson)
         setBooks(booksMeta)
