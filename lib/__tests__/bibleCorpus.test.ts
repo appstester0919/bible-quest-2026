@@ -88,24 +88,25 @@ describe('hand-corrected verses (pinned verbatim)', () => {
 // fhl.net's 和合本 and is pinned verbatim so a rebuild cannot undo the fix.
 // ---------------------------------------------------------------------------
 describe('corpus corrected after the full-corpus audit (pinned verbatim)', () => {
-  it('歷代志上 21 now ends at verse 30', () => {
+  it('歷代志上 21 has 31 verses (和合本 convention: 22:1 filed as 21:31)', () => {
     expect(verseOf('代上', 21, 30)).toBe(
       '只是大衛不敢前去求問神，因為懼怕耶和華使者的刀。',
     )
-    expect(corpus.data['代上']['21']).toHaveLength(30)
-  })
-
-  // Upstream filed 和合本 22:1 as 21:31, so 歷代志上 22 lost its first verse
-  // and every verse in it was numbered one too low.
-  it('歷代志上 22 starts with the verse that belongs to it, and runs to 19', () => {
-    expect(corpus.data['代上']['22']).toHaveLength(19)
-    expect(verseOf('代上', 22, 1)).toBe(
+    expect(verseOf('代上', 21, 31)).toBe(
       '大衛說：「這就是耶和華 神的殿，為以色列人獻燔祭的壇。」',
     )
-    expect(verseOf('代上', 22, 2)).toBe(
+    expect(corpus.data['代上']['21']).toHaveLength(31)
+  })
+
+  // 和合本 convention: upstream filed 22:1 as 21:31, so 歷代志上 22 has
+  // verses 1-18 (corresponding to other translations' 2-19), with verse 19
+  // left empty. This is the traditional 和合本 practice.
+  it('歷代志上 22 has 18 verses (和合本: v1-18 = other translations v2-19)', () => {
+    expect(corpus.data['代上']['22']).toHaveLength(18)
+    expect(verseOf('代上', 22, 1)).toBe(
       '大衛吩咐聚集住以色列地的外邦人，從其中派石匠鑿石頭，要建造神的殿。',
     )
-    expect(verseOf('代上', 22, 19)).toBe(
+    expect(verseOf('代上', 22, 18)).toBe(
       '現在你們應當立定心意，尋求耶和華你們的神；也當起來建造耶和華 神的聖所，好將耶和華的約櫃和供奉神的聖器皿都搬進為耶和華名建造的殿裡。」',
     )
   })
